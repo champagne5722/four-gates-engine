@@ -31,7 +31,8 @@ runs:
         extra=()
         # PR 事件簽出的是合併後版本，第一個父節點就是目標分支。
         if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-          git -C "$REPO_ROOT" -c core.quotePath=false diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
+          # --no-renames：改名要同時列出舊路徑與新路徑，否則把核心檔搬走就能冒充小改動。
+          git -C "$REPO_ROOT" -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
           extra=(--changed-files "$RUNNER_TEMP/changed-files.txt")
         fi
         python3 -I "$ACTION_PATH/../../engine/verify_gates.py" \

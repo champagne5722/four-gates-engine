@@ -658,9 +658,13 @@ def check_gate3(report, data):
     status = metrics.get("ceo_spot_check_status")
     report.check(gate, "G3-16", status in ("pending", "completed"), "CEO 抽查狀態已記錄",
                  "沒有記錄 CEO 抽查狀態", prefix + "ceo_spot_check_status", "填 pending（還沒抽查）或 completed（已抽查）")
-    counted = is_int(bugs) and bugs >= 0
-    report.check(gate, "G3-12", counted or (status == "pending" and bugs is None), "CEO 抽查問題數與狀態相符",
-                 "CEO 抽查問題數要填 0 以上的整數；還沒抽查才能填 null",
+    if status == "pending":
+        ok, reason = bugs is None, "CEO 還沒抽查，問題數卻填了 %s；沒查過不能寫成 0 或任何數字" % show(bugs)
+    elif status == "completed":
+        ok, reason = is_int(bugs) and bugs >= 0, "CEO 已抽查，問題數要填 0 以上的整數（目前 %s）" % show(bugs)
+    else:
+        ok, reason = False, "沒有有效的抽查狀態，無法判斷問題數對不對"
+    report.check(gate, "G3-12", ok, "CEO 抽查問題數與狀態相符", reason,
                  prefix + "ceo_spot_check_bugs_found", "還沒抽查填 null，抽查後填實際數字")
     report.check(gate, "G3-13", is_int(rounds) and rounds >= 1, "CEO 決策回合數已記錄",
                  "CEO 決策回合數要填 1 以上的整數", prefix + "ceo_decision_rounds", "填實際來回次數")
@@ -671,8 +675,46 @@ def check_gate3(report, data):
 
 # ---------- 第 4 關 ----------
 
-def check_gate4(report, data, repo_root):
+def load_error_history(report, repo_root, config):
+    """讀跨 PR 的錯誤歷史，回傳 {錯誤代號: 累計次數}；沒設定就回傳空的。"""
+    gate, rule = "GATE4", "G4-00H"
+    relative = config.get("error_history_path")
+    if relative is None:
+        return {}
+    fix = "在 `project-gate.json` 的 `error_history_path` 填 repo 內的檔案，格式為 {\"errors\": [{\"id\": \"…\", \"occurrence_count\": 1}]}"
+
+    def bad(reason):
+        report.check(gate, rule, False, "", "錯誤歷史檔 %s %s，無法累計過去的次數" % (show(relative), reason),
+                     "error_history_path", fix)
+        return {}
+
+    target = resolve_inside(repo_root, relative)
+    if target is None:
+        return bad("不在這個 repo 裡")
+    if not target.is_file():
+        return bad("不存在")
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return bad("不是有效的 JSON")
+    errors = as_dict(data).get("errors")
+    if not isinstance(errors, list):
+        return bad("缺少 `errors` 清單")
+    counts = {}
+    for index, item in enumerate(errors):
+        item = as_dict(item)
+        count = item.get("occurrence_count")
+        if not is_text(item.get("id")) or not is_int(count) or count < 1:
+            return bad("第 %d 筆缺少 `id`，或 `occurrence_count` 不是 1 以上的整數" % (index + 1))
+        key = error_key(item["id"])
+        counts[key] = counts.get(key, 0) + count
+    report.check(gate, rule, True, "錯誤歷史檔可以讀取，共 %d 種錯誤" % len(counts), "", "error_history_path")
+    return counts
+
+
+def check_gate4(report, data, repo_root, config):
     gate = "GATE4"
+    history = load_error_history(report, repo_root, config)
     errors = data.get("errors")
     clean = data.get("no_errors_confirmed") is True
     ok = isinstance(errors, list) and clean == (len(errors) == 0)
@@ -701,10 +743,14 @@ def check_gate4(report, data, repo_root):
                             "錯誤 %s 的欄位不完整或格式不對" % name, field,
                             "依範本補齊；`category` 只能是 P1 / P2 / P3 / reporting"):
             continue
-        total = totals[error_key(item["id"])]
+        key = error_key(item["id"])
+        past, current = history.get(key, 0), totals[key]
+        total = past + current
         exists = is_executable_check(repo_root, ref)
         if total >= 2 or high:
             why = "已發生 %d 次" % total if total >= 2 else "屬於高損失"
+            if past:
+                why += "（歷史累計 %d 次 + 本次 %d 次 = 共 %d 次）" % (past, current, total)
             message = "沒有升級成自動檢查" if not upgraded else "宣稱的檢查檔 %s 不存在、是空的，或只是說明文件" % show(ref)
             report.check(gate, "G4-03", upgraded and exists, "錯誤 %s 已升級成自動檢查" % name,
                          "錯誤 %s %s，%s" % (name, why, message), field + ".upgraded_to_check",
@@ -748,7 +794,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None):
         if data["GATE3"] is not None:
             check_gate3(report, data["GATE3"])
         if data["GATE4"] is not None:
-            check_gate4(report, data["GATE4"], repo_root)
+            check_gate4(report, data["GATE4"], repo_root, config)
     failed = [c for c in report.checks if not c["passed"]]
     return {
         "result": "PASS" if report.passed else "FAIL",

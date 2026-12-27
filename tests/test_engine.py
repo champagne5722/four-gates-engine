@@ -455,6 +455,21 @@ class Gate3Tests(GateCase):
         self.gates[2]["indirect_design_metrics"].update(ceo_spot_check_status="pending", ceo_spot_check_bugs_found=None)
         self.assertEqual(self.major()["result"], "PASS")
 
+    def test_spot_check_count_must_match_status(self):
+        for status, bugs, ok in (("pending", None, True), ("pending", 0, False), ("pending", 2, False),
+                                 ("pending", -1, False), ("pending", "0", False), ("pending", False, False),
+                                 ("completed", 0, True), ("completed", 3, True), ("completed", None, False),
+                                 ("completed", -1, False), ("completed", "0", False), ("completed", True, False),
+                                 ("later", None, False), (None, 0, False)):
+            with self.subTest(status=status, bugs=bugs):
+                self.gates[2]["indirect_design_metrics"].update(ceo_spot_check_status=status,
+                                                                ceo_spot_check_bugs_found=bugs)
+                result = self.major()
+                if ok:
+                    self.assertEqual(result["result"], "PASS")
+                else:
+                    self.assert_blocked(result, "G3-12")
+
 
 class Gate4Tests(GateCase):
     def error(self, **changes):
@@ -498,6 +513,46 @@ class Gate4Tests(GateCase):
                     self.assertEqual(result["result"], "PASS")
                 else:
                     self.assert_blocked(result, "G4-03")
+
+
+class ErrorHistoryTests(GateCase):
+    def history(self, content, path="changes/error-history.json"):
+        self.config = self.repo / "project-gate.json"
+        self.config.write_text(json.dumps({"error_history_path": path}), encoding="utf-8")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        (self.repo / "changes/error-history.json").write_text(text, encoding="utf-8")
+        self.gates[3]["errors"][0].update(high_loss=False, upgraded_to_check=False, new_check_or_test_ref="")
+
+    def test_past_and_current_counts_are_added(self):
+        for past_id in ("E1", " e1 ", "Ｅ１"):
+            with self.subTest(past_id=past_id):
+                self.history({"errors": [{"id": past_id, "occurrence_count": 2}]})
+                result = self.major()
+                self.assert_blocked(result, "G4-03")
+                self.assertIn("歷史累計 2 次 + 本次 1 次 = 共 3 次", vg.to_markdown(result))
+        self.gates[3]["errors"][0].update(upgraded_to_check=True, new_check_or_test_ref="tests/guard.py")
+        self.assertEqual(self.major()["result"], "PASS")
+
+    def test_unrelated_or_empty_history_passes(self):
+        for errors in ([], [{"id": "E9", "occurrence_count": 5}]):
+            self.history({"errors": errors})
+            self.assertEqual(self.major()["result"], "PASS")
+
+    def test_bad_history_is_blocked_without_crashing(self):
+        for content in ("{壞掉", [], {}, {"errors": {}}, {"errors": ["x"]}, {"errors": [{"id": " ", "occurrence_count": 1}]},
+                        {"errors": [{"id": "E1"}]}, {"errors": [{"id": "E1", "occurrence_count": 0}]},
+                        {"errors": [{"id": "E1", "occurrence_count": True}]}):
+            with self.subTest(content=content):
+                self.history(content)
+                self.assert_blocked(self.major(), "G4-00H")
+        for path in ("../error-history.json", "/error-history.json", "changes/none.json", "changes", "", 3):
+            with self.subTest(path=path):
+                self.history({"errors": []}, path)
+                self.assert_blocked(self.major(), "G4-00H")
+
+    def test_projects_without_history_are_unchanged(self):
+        rules = {c["rule_id"] for c in self.major()["checks"]}
+        self.assertNotIn("G4-00H", rules)
 
 
 class OutputTests(GateCase):
