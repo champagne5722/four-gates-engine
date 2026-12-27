@@ -1,0 +1,24 @@
+name: 每週防腐化健檢
+description: 讀 4 本帳，輸出 JSON 與白話 Markdown 摘要
+inputs:
+  ledgers_dir:
+    description: 帳本資料夾路徑
+    required: true
+  json_out:
+    description: JSON 結果檔
+    required: true
+  md_out:
+    description: Markdown 摘要檔
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        LEDGERS_DIR: ${{ inputs.ledgers_dir }}
+        JSON_OUT: ${{ inputs.json_out }}
+        MD_OUT: ${{ inputs.md_out }}
+      run: |
+        python3 -I "$ACTION_PATH/../../engine/weekly_antirot.py" \
+          --ledgers-dir "$LEDGERS_DIR" --json-out "$JSON_OUT" --md-out "$MD_OUT"

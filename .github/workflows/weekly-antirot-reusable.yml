@@ -1,0 +1,65 @@
+name: 每週防腐化健檢（共用）
+
+on:
+  workflow_call:
+    inputs:
+      ledgers_dir:
+        description: 帳本資料夾
+        type: string
+        default: ledgers
+      engine_ref:
+        description: 釘住的引擎版本（完整 commit SHA），必須與 uses 後面的版本相同
+        type: string
+        required: true
+      create_issue:
+        description: 是否開立或更新每週摘要議題
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  weekly-antirot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 確認引擎版本有釘住且一致
+        env:
+          ENGINE_REF: ${{ inputs.engine_ref }}
+          ACTUAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ "$ENGINE_REF" != "$ACTUAL_SHA" ]; then
+            echo "::error::引擎版本不一致：engine_ref 是 $ENGINE_REF，實際執行的是 $ACTUAL_SHA。"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          path: target
+          persist-credentials: false
+
+      - name: 執行健檢
+        uses: $/actions/weekly-antirot
+        with:
+          ledgers_dir: target/${{ inputs.ledgers_dir }}
+          json_out: antirot.json
+          md_out: antirot.md
+
+      - name: 輸出摘要
+        run: cat antirot.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 開立或更新本週議題
+        if: inputs.create_issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="每週防腐化健檢 $(TZ=Asia/Taipei date +%G-W%V)"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title \
+            | jq -r --arg title "$title" '[.[] | select(.title == $title)][0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body-file antirot.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file antirot.md
+          fi

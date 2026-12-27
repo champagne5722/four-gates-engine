@@ -1,0 +1,103 @@
+name: 四關檢查（共用）
+
+on:
+  workflow_call:
+    inputs:
+      pr_dir:
+        description: 交件資料夾
+        type: string
+        default: changes/current
+      config_path:
+        description: 專案設定檔
+        type: string
+        default: project-gate.json
+      engine_ref:
+        description: 釘住的引擎版本（完整 commit SHA），必須與 uses 後面的版本相同
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  four-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 確認引擎版本有釘住且一致
+        env:
+          ENGINE_REF: ${{ inputs.engine_ref }}
+          ACTUAL_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ "$ENGINE_REF" != "$ACTUAL_SHA" ]; then
+            echo "::error::引擎版本不一致：engine_ref 是 $ENGINE_REF，實際執行的是 $ACTUAL_SHA。請把 gates.yml 裡兩處版本改成同一個完整 SHA。"
+            exit 1
+          fi
+
+      - name: 取出被檢查的專案
+        uses: actions/checkout@v4
+        with:
+          path: target
+          fetch-depth: 2
+          persist-credentials: false
+
+      # $/ 代表「這份共用流程所在的 repo、同一個 commit」。
+      # 呼叫端的 GITHUB_TOKEN 只能讀自己的 repo，不能 checkout 私有引擎，所以由 runner 下載。
+      - name: 執行四關檢查
+        id: verify
+        continue-on-error: true
+        uses: $/actions/verify
+        with:
+          repo_root: target
+          pr_dir: ${{ inputs.pr_dir }}
+          config_path: ${{ inputs.config_path }}
+          json_out: gate-result.json
+          md_out: gate-report.md
+
+      - name: 輸出摘要
+        if: always()
+        run: |
+          if [ ! -f gate-report.md ]; then
+            printf '## 四關檢查：無法執行\n\n檢查程式沒有產出報告，請看 Actions 執行紀錄。\n' > gate-report.md
+          fi
+          cat gate-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 回覆到 PR
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          marker='<!-- four-gates-report -->'
+          { echo "$marker"; head -c 60000 gate-report.md; printf '\n檢查版本：`%s`，[完整執行紀錄](%s)\n' "${HEAD_SHA:0:7}" "$RUN_URL"; } > comment.md
+          # 固定更新同一則留言，避免每次推送都多一則。
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md --silent
+          else
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+          fi
+
+      - name: 保存結果檔
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: four-gates-result
+          path: |
+            gate-result.json
+            gate-report.md
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: 回報最終結果
+        if: always()
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          echo "四關檢查結果：$OUTCOME"
+          [ "$OUTCOME" = "success" ]

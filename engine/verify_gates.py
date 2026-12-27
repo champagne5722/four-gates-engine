@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""四道硬關卡驗證器：只用 Python 標準函式庫，結果只取決於輸入檔案。
+
+用法：
+  python3 engine/verify_gates.py --repo-root <repo> --pr-dir <artifact_dir>
+      [--config project-gate.json] [--mode auto|minor|major]
+      [--changed-files <file>] [--json-out <file>] [--md-out <file>]
+
+結束碼：0 = 通過，1 = 未通過。
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import re
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+GATE_NAMES = {
+    "META": "改動分級",
+    "MINOR": "小改動短卡",
+    "GATE1": "第 1 關 目標與未知",
+    "GATE2": "第 2 關 規格與知識",
+    "GATE3": "第 3 關 實證與盲審",
+    "GATE4": "第 4 關 錯誤左移",
+}
+
+GATE_FILES = {
+    "GATE1": "gate1-goal-unknowns.json",
+    "GATE2": "gate2-spec-knowledge.json",
+    "GATE3": "gate3-verification-review.json",
+    "GATE4": "gate4-error-shift-left.json",
+}
+
+MODEL_LIMIT_NOTE = (
+    "已知限制：自動檢查只能核對檔案裡「宣告」的模型名稱，"
+    "無法證明實際上是哪個模型執行審查。"
+)
+
+VAGUE_PHRASES = ("優化體驗", "提升效率", "改善流程", "變更好", "提升品質")
+
+# 數字後面接單位，或比較用語後面接數字，才算可量測。
+_UNITS = (
+    r"%|％|‰|毫秒|秒|分鐘|分|小時|天|日|週|周|個月|年|次|筆|件|人|位|元|題|個|倍|張|步|頁|欄|組|點|例|"
+    r"ms\b|s\b|secs?\b|seconds?\b|mins?\b|minutes?\b|hours?\b|hrs?\b|days?\b|weeks?\b|months?\b|"
+    r"times?\b|orders?\b|users?\b|errors?\b|cases?\b|points?\b|x\b"
+)
+MEASURABLE = re.compile(
+    r"\d(?:[\d,.]*)\s*(?:" + _UNITS + r")"
+    r"|(?:<=|>=|<|>|=|≤|≥|低於|高於|不超過|不低於|至少|至多|最多|小於|大於|達到|降到|降至|升到|升至)\s*\d",
+    re.IGNORECASE,
+)
+
+# 日期、年份與序數不是目標值；先拿掉，避免「2026年優化體驗」被當成有數字。
+CALENDAR = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}\s*[年/.\-]\s*\d{1,2}(?:\s*[月/.\-](?:\s*\d{1,2}\s*[日號]?)?)?(?!\d)"
+    r"|(?<!\d)(?:19|20)\d{2}\s*年度?"
+    r"|(?<!\d)(?:19|20)\d{2}(?![\d,.]|\s*(?:" + _UNITS + r"))"
+    r"|民國\s*\d+\s*年度?"
+    r"|(?<!\d)\d{1,2}\s*月(?:\s*\d{1,2}\s*[日號])?"
+    r"|第\s*\d+\s*(?:" + _UNITS + r"|季|版)",
+    re.IGNORECASE,
+)
+
+# 不需要外部標竿時，理由要正面說明它不是新模組、新流程或重大決策。
+SKIP_REASON = re.compile(
+    r"(?:不是|並非|不屬於|未新增|沒有新增)[^。；;]{0,20}(?:新模組|新流程|模組|流程|重大決策)"
+    r"|not\s+a\s+(?:new\s+(?:module|workflow)|major\s+decision)", re.IGNORECASE)
+
+CHECK_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".sh", ".yml", ".yaml"}
+CHECK_FOLDERS = ("tests/", "engine/", ".github/workflows/")
+DOC_SUFFIXES = {".md", ".markdown", ".txt", ".rst", ".adoc", ".pdf", ".doc", ".docx", ".html", ".htm"}
+
+UNRESOLVED_MARKERS = (
+    ("尚未查證", re.compile("尚未查證")),
+    ("待確認", re.compile("待確認")),
+    ("UNVERIFIED", re.compile(r"(?<![A-Z])UNVERIFIED(?![A-Z])", re.IGNORECASE)),
+    ("TBD", re.compile(r"(?<![A-Z])TBD(?![A-Z])", re.IGNORECASE)),
+)
+MARKER_EXEMPT_KEYS = {"rule_description", "notes_about_policy"}
+
+MODEL_FAMILIES = {
+    "claude": ("claude", "anthropic", "opus", "sonnet", "haiku"),
+    "gemini": ("gemini", "google"),
+    "openai": ("gpt", "openai", "chatgpt", "codex", "o1", "o3", "o4"),
+    "grok": ("grok", "xai"),
+    "deepseek": ("deepseek",),
+    "qwen": ("qwen",),
+    "llama": ("llama",),
+    "mistral": ("mistral", "mixtral"),
+    "kimi": ("kimi", "moonshot"),
+}
+
+CEO_RISK_FLAGS = (
+    ("new_flow_usability", "touched"),
+    ("business_value", "touched"),
+    ("business_viability_irreversible", "touched"),
+    ("technical_feasibility", "hurts_core_or_irreversible_schema"),
+)
+RISK_LABELS = {
+    "technical_feasibility": "技術可行性（會傷到核心或不可逆的資料結構）",
+    "new_flow_usability": "新流程好不好用",
+    "business_value": "商業價值",
+    "business_viability_irreversible": "商業上不可逆",
+}
+PREMORTEM_ROLES = {
+    "frontline_opponent": "第一線反對者",
+    "extreme_edge_tester": "極端情境測試者",
+    "system_reality_checker": "系統現況查核者",
+    "business_guardrail_auditor": "商業護欄稽核者",
+}
+
+
+# ---------- 小工具 ----------
+
+def is_text(value):
+    """至少要有一個文字或數字；空白、隱形字元、純標點都不算有填。"""
+    return isinstance(value, str) and any(c.isalnum() for c in value)
+
+
+def is_measurable(text):
+    plain = unicodedata.normalize("NFKC", text)
+    return MEASURABLE.search(CALENDAR.sub(" ", plain)) is not None
+
+
+def is_executable_check(root, relative):
+    """檢查檔必須真的存在、有內容，而且是會執行的檔案，不是說明文件。"""
+    target = resolve_inside(root, relative)
+    if target is None or not target.is_file() or target.stat().st_size == 0:
+        return False
+    suffix = target.suffix.lower()
+    if suffix in DOC_SUFFIXES:
+        return False
+    inside = target.relative_to(Path(root).resolve()).as_posix()
+    return suffix in CHECK_SUFFIXES or inside.startswith(CHECK_FOLDERS)
+
+
+def error_key(value):
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value))).strip().lower()
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def show(value, limit=60):
+    """把使用者內容安全地放進 Markdown：去換行、去反引號、截短。"""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = re.sub(r"\s+", " ", text).replace("`", "'")
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return "`" + (text or "（空白）") + "`"
+
+
+def model_family(name):
+    """把模型名稱歸到家族；認不出來或同時像兩家時回傳 None。"""
+    if not is_text(name):
+        return None
+    tokens = [t for t in re.split(r"[^a-z0-9]+", name.lower()) if t]
+    found = set()
+    for family, aliases in MODEL_FAMILIES.items():
+        for token in tokens:
+            for alias in aliases:
+                rest = token[len(alias):]
+                if token.startswith(alias) and (rest == "" or rest[0].isdigit()):
+                    found.add(family)
+    return found.pop() if len(found) == 1 else None
+
+
+def resolve_inside(root, relative):
+    """回傳 repo 內的真實路徑；絕對路徑或跳出 repo 的路徑回傳 None。"""
+    if not is_text(relative) or Path(relative).is_absolute():
+        return None
+    root = Path(root).resolve()
+    target = (root / relative).resolve()
+    if target != root and root not in target.parents:
+        return None
+    return target
+
+
+def sha256_of(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def find_markers(node, path=""):
+    """遞迴找出未解決標記，回傳 [(欄位路徑, 標記)]。"""
+    hits = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key not in MARKER_EXEMPT_KEYS:
+                hits += find_markers(value, path + "." + key if path else key)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            hits += find_markers(value, "%s[%d]" % (path, index))
+    elif isinstance(node, str):
+        # 正規化並去空白，避免用全形字或中間加空格繞過。
+        plain = re.sub(r"\s+", "", unicodedata.normalize("NFKC", node))
+        spaced = unicodedata.normalize("NFKC", node)
+        for name, pattern in UNRESOLVED_MARKERS:
+            if pattern.search(spaced) or (not name.isascii() and pattern.search(plain)):
+                hits.append((path, name))
+    return hits
+
+
+class Report:
+    def __init__(self):
+        self.checks = []
+
+    def check(self, gate, rule_id, ok, passed, failed, field="", fix=""):
+        self.checks.append({
+            "rule_id": rule_id,
+            "gate": gate,
+            "passed": bool(ok),
+            "reason": passed if ok else failed,
+            "field": field,
+            "how_to_fix": "" if ok else fix,
+        })
+        return bool(ok)
+
+    def text(self, gate, rule_id, parent, key, label, prefix=""):
+        field = prefix + key
+        return self.check(gate, rule_id, is_text(as_dict(parent).get(key)),
+                          label + "已填寫", label + "沒有填", field,
+                          "在 `%s` 寫一段具體文字" % field)
+
+    def items(self, gate, rule_id, parent, key, label, minimum=1, maximum=None, prefix="", of=str):
+        field = prefix + key
+        value = as_dict(parent).get(key)
+        count = len(value) if isinstance(value, list) else 0
+        ok = isinstance(value, list) and count >= minimum and (maximum is None or count <= maximum)
+        ok = ok and all(is_text(v) if of is str else isinstance(v, dict) and v for v in value)
+        need = "至少 %d 項" % minimum if maximum is None else "%d 到 %d 項" % (minimum, maximum)
+        return self.check(gate, rule_id, ok, "%s有 %d 項" % (label, count),
+                          "%s需要%s，而且每項都要有實際內容（目前 %d 項）" % (label, need, count),
+                          field, "把 `%s` 補成%s的清單" % (field, need))
+
+    @property
+    def passed(self):
+        return bool(self.checks) and all(c["passed"] for c in self.checks)
+
+
+def load_json(report, gate, rule_id, path, label):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        report.check(gate, rule_id, False, "", "找不到檔案 `%s`（%s）" % (path.name, label),
+                     path.name, "依範本新增 `%s`" % path.name)
+        return None
+    except (ValueError, OSError) as error:
+        report.check(gate, rule_id, False, "", "`%s` 不是有效的 JSON：%s" % (path.name, error),
+                     path.name, "修正 JSON 格式（常見原因：多或少逗號、引號沒關）")
+        return None
+    ok = report.check(gate, rule_id, isinstance(data, dict), "`%s` 可以讀取" % path.name,
+                      "`%s` 最外層必須是物件 { }" % path.name, path.name, "依範本修正最外層結構")
+    return data if ok else None
+
+
+def check_two_families(report, gate, rule_id, author, reviewer, field):
+    fam_a, fam_r = model_family(author), model_family(reviewer)
+    if fam_a is None or fam_r is None:
+        message = "認不出模型家族：作者 %s、審查者 %s" % (show(author or ""), show(reviewer or ""))
+    else:
+        message = "作者與審查者是同一家模型（都是 %s），等於自己審自己" % fam_a
+    report.check(gate, rule_id, fam_a and fam_r and fam_a != fam_r,
+                 "作者（%s）與審查者（%s）是不同家的模型" % (fam_a, fam_r), message,
+                 field, "換另一家模型審查，並填寫真正執行的模型名稱")
+
+
+# ---------- 改動分級 ----------
+
+def decide_mode(report, meta, override):
+    declared = meta.get("mode") if meta else None
+    if meta and not report.check("META", "META-02", declared in ("minor", "major"),
+                                 "改動分級為 `%s`" % declared,
+                                 "`mode` 只能是 minor 或 major（目前 %s）" % show(declared), "mode",
+                                 "小改動填 minor，其他填 major"):
+        return None
+    if override == "auto":
+        return declared
+    report.check("META", "META-03", not (override == "minor" and declared == "major"),
+                 "指定以 %s 模式檢查" % override,
+                 "檔案宣告為 major，不能用參數降級成 minor", "mode", "移除 --mode minor")
+    return "major" if "major" in (override, declared) else "minor"
+
+
+def check_change_id(report, meta, artifacts):
+    """每份交件都要寫同一個 change_id，證明是為這次改動填的。"""
+    change_id = as_dict(meta).get("change_id")
+    if not report.text("META", "META-06", meta, "change_id", "這次改動的代號"):
+        return
+    for name, data in artifacts.items():
+        if data is not None:
+            report.check("META", "META-07", data.get("change_id") == change_id,
+                         "`%s` 屬於這次改動" % name,
+                         "`%s` 的代號 %s 和這次改動 %s 不同，可能是沿用舊交件"
+                         % (name, show(data.get("change_id")), show(change_id)),
+                         name + " 的 change_id", "依這次改動重填內容，再填 `change_id`：%s" % show(change_id))
+
+
+def check_markers(report, gate, rule_id, artifacts):
+    hits = [(name, path, marker) for name, data in artifacts.items() for path, marker in find_markers(data)]
+    report.check(gate, rule_id, not hits, "沒有留下未查證的內容",
+                 "還有未查證的內容：" + "；".join("`%s` 的 `%s` 出現「%s」" % hit for hit in hits[:8]),
+                 "、".join(sorted({path for _, path, _ in hits})[:8]),
+                 "先查證，再把標記換成查到的事實與來源")
+
+
+def check_changed_files(report, changed, pr_dir, repo_root, mode, config):
+    """用 PR 實際改動的檔案，擋下沿用舊交件與把大改動報成小改動。"""
+    try:
+        folder = pr_dir.resolve().relative_to(repo_root.resolve()).as_posix() + "/"
+    except ValueError:
+        folder = ""
+    required = ["change-meta.json"] + (["short-card.json"] if mode == "minor" else list(GATE_FILES.values()))
+    stale = [name for name in required if folder + name not in changed]
+    report.check("META", "META-04", not stale, "這個 PR 有更新全部交件檔",
+                 "這些交件檔在這個 PR 沒有更新，等於沿用上一次的內容：%s" % "、".join("`%s`" % n for n in stale),
+                 "、".join(stale), "依這次改動重填這些檔案")
+    if mode == "minor":
+        major_only = [p for p in as_list(config.get("major_only_paths")) if is_text(p)]
+        hits = [n for n in changed if any(n == p or (p.endswith("/") and n.startswith(p)) for p in major_only)]
+        report.check("META", "META-05", not hits, "沒有動到必須走大改動的檔案",
+                     "動到必須走大改動流程的檔案：%s" % "、".join(show(h) for h in hits[:5]),
+                     "mode", "把 `mode` 改成 major，並補齊四關檔案")
+
+
+def check_minor(report, card):
+    report.text("MINOR", "MINOR-02", card, "change_summary", "改了什麼")
+    report.text("MINOR", "MINOR-03", card, "author_model", "作者模型")
+    report.check("MINOR", "MINOR-04", card.get("touches_ceo_risks") is False,
+                 "已宣告沒有碰到需要 CEO 決定的風險",
+                 "碰到需要 CEO 決定的風險（或沒有明確填 false），不能走小改動",
+                 "touches_ceo_risks", "把 `change-meta.json` 的 `mode` 改成 major，並補齊四關檔案")
+    evidence = card.get("verification_evidence")
+    ok = is_text(evidence) or (isinstance(evidence, list) and evidence and all(is_text(e) for e in evidence))
+    report.check("MINOR", "MINOR-05", ok, "有附驗證證據", "沒有附驗證證據",
+                 "verification_evidence", "寫下怎麼驗證、看到什麼結果")
+
+
+# ---------- 第 1 關 ----------
+
+def valid_past_date(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return False
+    try:
+        day = datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    # 多留一天，容許雲端主機與使用者的時區差。
+    return day <= datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=1)
+
+
+def approved_risks(approvals):
+    covered = set()
+    for item in as_list(approvals):
+        item = as_dict(item)
+        if is_text(item.get("decision_quote")) and valid_past_date(item.get("approved_date")):
+            covered.update(c for c in as_list(item.get("risk_categories")) if isinstance(c, str))
+            if is_text(item.get("risk_category")):
+                covered.add(item["risk_category"])
+    return covered
+
+
+def check_gate1(report, data):
+    gate = "GATE1"
+    report.text(gate, "G1-01", data, "business_problem", "要解決的商業問題")
+
+    p1 = as_dict(data.get("p1_success"))
+    metric = p1.get("primary_metric")
+    if report.text(gate, "G1-02", p1, "primary_metric", "主要成功指標", "p1_success."):
+        vague = [w for w in VAGUE_PHRASES if w in metric]
+        message = "主要成功指標沒有可量測的數字與單位（年份、日期不算）：%s" % show(metric)
+        if vague:
+            message += "，只有空泛說法「%s」" % "、".join(vague)
+        report.check(gate, "G1-03", is_measurable(metric),
+                     "主要成功指標有數字與單位", message, "p1_success.primary_metric",
+                     "寫成「從多少變成多少」，例如：改單出錯從每週 5 次降到 1 次以下")
+    report.items(gate, "G1-04", p1, "counter_metrics", "反向指標（不能因此變差的數字）", prefix="p1_success.")
+    for number, key, label in (
+        (5, "stop_loss_line", "停損線"),
+        (6, "exception_escape_hatch", "例外逃生門"),
+        (7, "error_and_edge_handling", "錯誤與邊界處理"),
+        (8, "verification_timing", "驗證時間點"),
+        (9, "if_p_then_q", "若 P 則 Q 推論"),
+        (21, "stakeholder_win_win", "利害關係人雙贏說明"),
+    ):
+        report.text(gate, "G1-%02d" % number, p1, key, label, "p1_success.")
+    report.items(gate, "G1-10", p1, "out_of_scope", "明確不做的事", prefix="p1_success.")
+
+    p2 = as_dict(data.get("p2_direction"))
+    report.text(gate, "G1-11", p2, "restated_problem", "重述後的問題", "p2_direction.")
+    report.check(gate, "G1-12", p2.get("conversation_alignment_confirmed") is True,
+                 "已和 CEO 對齊方向", "還沒有確認和 CEO 對齊方向",
+                 "p2_direction.conversation_alignment_confirmed", "先對齊方向，確認後才填 true")
+    assumptions = p2.get("unasked_assumptions_treated_as_decided")
+    report.check(gate, "G1-13", assumptions == [], "沒有把沒問過的假設當成已決定",
+                 "有沒問過的假設被當成已決定，或欄位沒填：%s" % show(assumptions),
+                 "p2_direction.unasked_assumptions_treated_as_decided", "逐項問清楚後，把清單清空成 []")
+
+    check_risks(report, gate, data)
+    check_premortem(report, gate, as_dict(data.get("premortem_unknowns")))
+
+
+def check_risks(report, gate, data):
+    risks = as_dict(data.get("risk_classification"))
+    author = as_dict(data.get("premortem_unknowns")).get("author_model")
+
+    def risk_ok(name, ok, need):
+        report.check(gate, "G1-RISK-" + name, ok, "風險 `%s` 已評估" % name,
+                     "風險 `%s` 沒有填完整，需要：%s" % (name, need),
+                     "risk_classification." + name, "依範本補齊這一項風險")
+
+    tech = as_dict(risks.get("technical_feasibility"))
+    risk_ok("technical_feasibility",
+            tech.get("assessed") is True
+            and isinstance(tech.get("hurts_core_or_irreversible_schema"), bool)
+            and tech.get("owner") in ("bot", "ceo") and is_text(tech.get("reviewer_model")),
+            "assessed=true、hurts_core_or_irreversible_schema、owner（bot 或 ceo）、reviewer_model")
+    if tech.get("hurts_core_or_irreversible_schema") is True:
+        report.check(gate, "G1-22", tech.get("owner") == "ceo", "會傷到核心的技術風險由 CEO 決定",
+                     "技術改動會傷到核心或不可逆，不能由 Bot 自己決定",
+                     "risk_classification.technical_feasibility.owner", "把 `owner` 改成 ceo，並取得核准")
+    routine = as_dict(risks.get("routine_usability"))
+    risk_ok("routine_usability",
+            routine.get("assessed") is True and routine.get("owner") == "bot"
+            and is_text(routine.get("reviewer_model")),
+            "assessed=true、owner=bot、reviewer_model")
+    for name, item in (("technical_feasibility", tech), ("routine_usability", routine)):
+        check_two_families(report, gate, "G1-23", author, item.get("reviewer_model"),
+                           "risk_classification.%s.reviewer_model" % name)
+    for name in ("new_flow_usability", "business_value", "business_viability_irreversible"):
+        item = as_dict(risks.get(name))
+        risk_ok(name, isinstance(item.get("touched"), bool) and item.get("owner") == "ceo",
+                "touched（true 或 false）、owner=ceo")
+
+    covered = approved_risks(data.get("ceo_approvals"))
+    for name, flag in CEO_RISK_FLAGS:
+        if as_dict(risks.get(name)).get(flag) is True:
+            report.check(gate, "G1-CEO-" + name, name in covered,
+                         "「%s」已有 CEO 核准紀錄" % RISK_LABELS[name],
+                         "碰到「%s」，但沒有有效的 CEO 核准紀錄" % RISK_LABELS[name],
+                         "ceo_approvals",
+                         "請 CEO 決定後，補上 `risk_categories`（含 %s）、`decision_quote` 原話、"
+                         "`approved_date`（YYYY-MM-DD，不可是未來日期）" % name)
+
+
+def check_premortem(report, gate, pre):
+    prefix = "premortem_unknowns."
+    author = pre.get("author_model")
+    check_two_families(report, gate, "G1-14", author, pre.get("reviewer_model"),
+                       prefix + "author_model / reviewer_model")
+    report.check(gate, "G1-19", pre.get("premortem_reviewed_by_other_model") is True,
+                 "事前驗屍已由另一家模型審過", "事前驗屍還沒有由另一家模型實際審過",
+                 prefix + "premortem_reviewed_by_other_model", "請另一家模型真的審完，才填 true")
+    report.text(gate, "G1-20", pre, "premortem_review_summary", "事前驗屍的審查摘要", prefix)
+    roles = as_dict(pre.get("four_roles"))
+    for key, label in PREMORTEM_ROLES.items():
+        value = roles.get(key)
+        ok = is_text(value) or (isinstance(value, list) and value and all(is_text(v) for v in value))
+        report.check(gate, "G1-ROLE-" + key, ok, "事前驗屍角色「%s」已填" % label,
+                     "事前驗屍缺少角色「%s」的意見" % label, prefix + "four_roles." + key,
+                     "用這個角色的立場寫出最可能失敗的原因")
+    if report.items(gate, "G1-15", pre, "top_unknowns", "最重要的未知", 1, 3, prefix, of=dict):
+        for index, item in enumerate(pre["top_unknowns"]):
+            item, field = as_dict(item), "%stop_unknowns[%d]." % (prefix, index)
+            case = item.get("concrete_case")
+            report.check(gate, "G1-16", is_text(case) and len(case.strip()) >= 12,
+                         "未知 %d 有具體案例" % (index + 1),
+                         "未知 %d 的案例空白或太籠統：%s" % (index + 1, show(case or "")),
+                         field + "concrete_case", "寫出誰、在什麼情況、發生什麼事（至少 12 個字）")
+            report.text(gate, "G1-17", item, "consequence_if_ignored", "未知 %d 不處理的後果" % (index + 1), field)
+            report.text(gate, "G1-18", item, "options_ab_and_recommendation",
+                        "未知 %d 的 A/B 選項與建議" % (index + 1), field)
+
+
+# ---------- 第 2 關 ----------
+
+def check_gate2(report, data, gate1, repo_root, config):
+    gate = "GATE2"
+    report.text(gate, "G2-01", data, "spec_summary", "規格摘要")
+    report.items(gate, "G2-02", data, "out_of_scope", "明確不做的事")
+    if report.items(gate, "G2-03", data, "system_impact_table", "系統影響表", of=dict):
+        for index, row in enumerate(data["system_impact_table"]):
+            row = as_dict(row)
+            ok = (is_text(row.get("module")) and is_text(row.get("conflict_notes"))
+                  and row.get("status") in ("reuse", "modify", "unaffected"))
+            report.check(gate, "G2-04", ok, "系統影響表第 %d 列完整" % (index + 1),
+                         "系統影響表第 %d 列不完整，或 status 不是 reuse / modify / unaffected" % (index + 1),
+                         "system_impact_table[%d]" % index, "補齊 module、status、conflict_notes（沒有衝突就寫「無」）")
+    check_knowledge(report, gate, data, repo_root, config)
+
+    check_benchmark(report, gate, data, gate1, repo_root)
+
+
+def check_knowledge(report, gate, data, repo_root, config):
+    if not report.items(gate, "G2-05", data, "knowledge_citations", "知識引用", of=dict):
+        return
+    baseline = as_dict(data.get("p1_p2_knowledge_baseline"))
+    # 基準裡的每一份檔案都要驗，不只驗有引用的；否則漏引用就能躲過失效檢查。
+    current = set()
+    for name, recorded in baseline.items():
+        target = resolve_inside(repo_root, name)
+        exists = target is not None and target.is_file()
+        actual = sha256_of(target) if exists else None
+        same = exists and str(recorded).lower() == actual
+        if same:
+            current.add(target)
+        report.check(gate, "G2-08", same, "基準知識檔 %s 與確認時的版本一致" % show(name),
+                     "三角連動失效：確認目標與方向時依據的知識檔 %s %s。P3（知識）變了，"
+                     "原本的 P1（目標）與 P2（方向）就過期，必須重新確認"
+                     % (show(name), "內容已經改變" if exists else "已經不存在"),
+                     "p1_p2_knowledge_baseline", "重讀知識檔並重新確認 P1 與 P2，再更新指紋"
+                     + ("為 `%s`" % actual if exists else "清單"))
+    knowledge_dir = config.get("knowledge_dir")
+    cited = set()
+    for index, item in enumerate(data["knowledge_citations"]):
+        item = as_dict(item)
+        field = "knowledge_citations[%d]" % index
+        name = item.get("file_path")
+        report.text(gate, "G2-06", item, "rule_id", "第 %d 筆引用的規則代號" % (index + 1), field + ".")
+        target = resolve_inside(repo_root, name)
+        inside = target is not None
+        if inside and is_text(knowledge_dir):
+            folder = resolve_inside(repo_root, knowledge_dir)
+            inside = folder is not None and folder in target.parents
+        if not report.check(gate, "G2-07", inside and target.is_file(),
+                            "引用的知識檔 %s 存在" % show(name or ""),
+                            "引用的知識檔 %s 不存在，或不在知識資料夾內" % show(name or ""),
+                            field + ".file_path", "改成 repo 內真實存在的知識檔路徑"):
+            continue
+        cited.add(target)
+        actual = sha256_of(target)
+        stale = []
+        if str(item.get("recorded_sha256", "")).lower() != actual:
+            stale.append("`recorded_sha256`")
+        if target not in current:
+            stale.append("`p1_p2_knowledge_baseline`")
+        report.check(gate, "G2-08", not stale, "知識檔 %s 與確認時的版本一致" % show(name),
+                     "三角連動失效：知識檔 %s 的內容已經和 %s 記錄的版本不同。"
+                     "P3（知識）變了，原本的 P1（目標）與 P2（方向）就過期，必須重新確認"
+                     % (show(name), "、".join(stale)), field,
+                     "重讀這份知識檔，重新確認 P1 與 P2 仍成立，再把兩處指紋都更新為 `%s`" % actual)
+    for name in as_list(config.get("must_cite")):
+        target = resolve_inside(repo_root, name)
+        report.check(gate, "G2-10", target in cited, "必引知識檔 %s 已引用" % show(name),
+                     "專案規定必須引用 %s，但沒有引用" % show(name),
+                     "knowledge_citations", "加入這份知識檔的引用與指紋")
+
+
+def check_benchmark(report, gate, data, gate1, repo_root):
+    flag = data.get("triggers_external_benchmark")
+    if not report.check(gate, "G2-11", isinstance(flag, bool), "已判斷是否需要外部標竿",
+                        "沒有判斷是否需要外部標竿", "triggers_external_benchmark", "填 true 或 false"):
+        return
+    if not flag:
+        reason = data.get("skip_reason")
+        report.text(gate, "G2-18", data, "skip_reason", "不做外部標竿的理由")
+        risks = as_dict(as_dict(gate1).get("risk_classification"))
+        big = [n for n in ("new_flow_usability", "business_viability_irreversible")
+               if as_dict(risks.get(n)).get("touched") is True]
+        if big:
+            report.check(gate, "G2-19", is_text(reason) and SKIP_REASON.search(reason),
+                         "已說明為什麼不需要外部標竿",
+                         "碰到「%s」卻不做外部標竿，理由沒有說明它為何不是新模組、新流程或重大決策"
+                         % "、".join(RISK_LABELS[n] for n in big), "skip_reason",
+                         "補做外部標竿；或在理由寫明「不是新模組／新流程／重大決策，因為……」")
+        return
+    prefix = "external_benchmark."
+    bench = as_dict(data.get("external_benchmark"))
+    if report.items(gate, "G2-12", bench, "benchmarks", "外部標竿", 2, 3, prefix, of=dict):
+        for index, item in enumerate(bench["benchmarks"]):
+            missing = [k for k in ("name", "source_ref", "similarities", "differences", "why_they_do_it")
+                       if not is_text(item.get(k))]
+            report.check(gate, "G2-13", not missing, "外部標竿 %d 完整" % (index + 1),
+                         "外部標竿 %d 缺少：%s" % (index + 1, "、".join(missing)),
+                         "%sbenchmarks[%d]" % (prefix, index), "補齊缺少的欄位，來源要附公開文件連結")
+    report.text(gate, "G2-14", bench, "track_switch_alternative", "換軌方案", prefix)
+    test = as_dict(bench.get("prototype_stress_test"))
+    prefix += "prototype_stress_test."
+    target = resolve_inside(repo_root, test.get("prototype_path"))
+    report.check(gate, "G2-15", target is not None and target.is_file(), "可操作原型存在",
+                 "找不到可操作原型 %s" % show(test.get("prototype_path") or ""),
+                 prefix + "prototype_path", "填 repo 內真實存在的原型檔路徑")
+    report.items(gate, "G2-16", test, "normal_cases", "原型一般案例", 3, None, prefix)
+    report.items(gate, "G2-17", test, "tricky_edge_cases", "原型刁鑽案例", 2, None, prefix)
+
+
+# ---------- 第 3 關 ----------
+
+def check_gate3(report, data):
+    gate = "GATE3"
+    check_two_families(report, gate, "G3-01", data.get("author_model"), data.get("reviewer_model"),
+                       "author_model / reviewer_model")
+    if report.items(gate, "G3-02", data, "empirical_evidence", "實測證據", of=dict):
+        for index, item in enumerate(data["empirical_evidence"]):
+            item = as_dict(item)
+            ok = (is_text(item.get("item")) and is_text(item.get("proof_ref"))
+                  and item.get("status") in ("verified", "unverifiable_honestly_marked"))
+            report.check(gate, "G3-03", ok, "實測證據 %d 完整" % (index + 1),
+                         "實測證據 %d 不完整，或狀態不是 verified / unverifiable_honestly_marked" % (index + 1),
+                         "empirical_evidence[%d]" % index, "補齊 item、status、proof_ref（證據在哪裡）")
+
+    report.text(gate, "G3-15", data, "senior_pm_perspective", "資深產品經理會多看的一點")
+
+    prefix = "blind_review."
+    blind = as_dict(data.get("blind_review"))
+    report.check(gate, "G3-04", blind.get("blind_inputs_only") is True, "審查者只看到盲審資料",
+                 "沒有確認審查者只看到盲審資料", prefix + "blind_inputs_only",
+                 "由另一家模型只看需求與成品審查，完成後才填 true")
+    report.check(gate, "G3-05", blind.get("fake_compliance_checked") is True, "已檢查是否假裝合規",
+                 "還沒有檢查是否假裝合規", prefix + "fake_compliance_checked",
+                 "盲審時檢查有沒有只填欄位、沒有真的做到，完成後才填 true")
+    findings = blind.get("drift_findings")
+    if report.check(gate, "G3-06", isinstance(findings, list), "有列出偏離項目清單", "沒有偏離項目清單",
+                    prefix + "drift_findings", "填入盲審找到的偏離；沒有就填 []"):
+        for index, item in enumerate(findings):
+            item = as_dict(item)
+            ok = (item.get("type") in ("missing", "extra", "mismatch") and is_text(item.get("description"))
+                  and item.get("resolution_status") == "resolved" and is_text(item.get("resolution_note")))
+            report.check(gate, "G3-07", ok, "偏離項目 %d 已解決" % (index + 1),
+                         "偏離項目 %d 還沒解決或資料不完整：%s" % (index + 1, show(item.get("description") or "")),
+                         "%sdrift_findings[%d]" % (prefix, index),
+                         "處理後填 `resolution_status: resolved` 與處理說明；`type` 只能是 missing / extra / mismatch")
+    verdict = blind.get("raw_verdict")
+    report.check(gate, "G3-08", verdict == "PASS", "盲審結論為 PASS",
+                 "盲審結論不是 PASS（目前 %s）" % show(verdict), prefix + "raw_verdict",
+                 "等另一家模型真的完成盲審，照原文填入結論，不可自行代填")
+    report.text(gate, "G3-09", blind, "raw_report_excerpt", "盲審原文", prefix)
+
+    if report.items(gate, "G3-10", data, "reconciliation_table", "需求對帳表", of=dict):
+        for index, row in enumerate(data["reconciliation_table"]):
+            row = as_dict(row)
+            ok = (is_text(row.get("ceo_requirement")) and is_text(row.get("delivered_evidence"))
+                  and row.get("status") in ("pass", "honestly_limited"))
+            report.check(gate, "G3-11", ok, "對帳表第 %d 列通過" % (index + 1),
+                         "對帳表第 %d 列沒有通過：%s" % (index + 1, show(row.get("ceo_requirement") or "")),
+                         "reconciliation_table[%d]" % index,
+                         "補上交付證據；做不到就誠實標 honestly_limited 並說明")
+
+    prefix = "indirect_design_metrics."
+    metrics = as_dict(data.get("indirect_design_metrics"))
+    bugs, rounds = metrics.get("ceo_spot_check_bugs_found"), metrics.get("ceo_decision_rounds")
+    ratio = metrics.get("design_items_mapped_to_goal_ratio")
+    status = metrics.get("ceo_spot_check_status")
+    report.check(gate, "G3-16", status in ("pending", "completed"), "CEO 抽查狀態已記錄",
+                 "沒有記錄 CEO 抽查狀態", prefix + "ceo_spot_check_status", "填 pending（還沒抽查）或 completed（已抽查）")
+    counted = is_int(bugs) and bugs >= 0
+    report.check(gate, "G3-12", counted or (status == "pending" and bugs is None), "CEO 抽查問題數與狀態相符",
+                 "CEO 抽查問題數要填 0 以上的整數；還沒抽查才能填 null",
+                 prefix + "ceo_spot_check_bugs_found", "還沒抽查填 null，抽查後填實際數字")
+    report.check(gate, "G3-13", is_int(rounds) and rounds >= 1, "CEO 決策回合數已記錄",
+                 "CEO 決策回合數要填 1 以上的整數", prefix + "ceo_decision_rounds", "填實際來回次數")
+    report.check(gate, "G3-14", is_number(ratio) and 0.99 <= ratio <= 1.0, "設計項目都對應到目標",
+                 "設計項目對應到目標的比例不足 0.99（目前 %s）" % show(ratio),
+                 prefix + "design_items_mapped_to_goal_ratio", "刪掉對不到目標的設計，或補上對應關係")
+
+
+# ---------- 第 4 關 ----------
+
+def check_gate4(report, data, repo_root):
+    gate = "GATE4"
+    errors = data.get("errors")
+    clean = data.get("no_errors_confirmed") is True
+    ok = isinstance(errors, list) and clean == (len(errors) == 0)
+    if not report.check(gate, "G4-01", ok, "錯誤紀錄狀態清楚",
+                        "錯誤紀錄互相矛盾或沒填：沒有錯誤要填 `no_errors_confirmed: true` 且 `errors: []`；"
+                        "有錯誤就要列在 `errors`，並把前者改成 false", "no_errors_confirmed / errors",
+                        "依實際情況二選一"):
+        return
+    # 同一個 id 拆成多筆時合併計數，避免把重複犯錯寫成多個「第一次」。
+    totals = {}
+    for item in errors:
+        item = as_dict(item)
+        if is_int(item.get("occurrence_count")):
+            key = error_key(item.get("id"))
+            totals[key] = totals.get(key, 0) + item["occurrence_count"]
+    for index, item in enumerate(errors):
+        item, field = as_dict(item), "errors[%d]" % index
+        name = show(item.get("id") or "第 %d 筆" % (index + 1))
+        count, high = item.get("occurrence_count"), item.get("high_loss")
+        upgraded, ref = item.get("upgraded_to_check"), item.get("new_check_or_test_ref")
+        complete = (all(is_text(item.get(k)) for k in ("id", "trigger_condition", "root_cause"))
+                    and item.get("category") in ("P1", "P2", "P3", "reporting")
+                    and is_int(count) and count >= 1 and isinstance(high, bool)
+                    and isinstance(upgraded, bool) and isinstance(ref, str))
+        if not report.check(gate, "G4-02", complete, "錯誤 %s 紀錄完整" % name,
+                            "錯誤 %s 的欄位不完整或格式不對" % name, field,
+                            "依範本補齊；`category` 只能是 P1 / P2 / P3 / reporting"):
+            continue
+        total = totals[error_key(item["id"])]
+        exists = is_executable_check(repo_root, ref)
+        if total >= 2 or high:
+            why = "已發生 %d 次" % total if total >= 2 else "屬於高損失"
+            message = "沒有升級成自動檢查" if not upgraded else "宣稱的檢查檔 %s 不存在、是空的，或只是說明文件" % show(ref)
+            report.check(gate, "G4-03", upgraded and exists, "錯誤 %s 已升級成自動檢查" % name,
+                         "錯誤 %s %s，%s" % (name, why, message), field + ".upgraded_to_check",
+                         "新增一個會擋下這個錯誤的測試或檢查，再填 `upgraded_to_check: true` 與檔案路徑")
+        else:
+            report.check(gate, "G4-04", not upgraded or exists, "錯誤 %s 第一次發生，留紀錄即可" % name,
+                         "錯誤 %s 宣稱已升級，但檢查檔 %s 不存在、是空的，或只是說明文件" % (name, show(ref)),
+                         field + ".new_check_or_test_ref", "填真實存在的檔案，或把 `upgraded_to_check` 改回 false")
+
+
+# ---------- 主流程與輸出 ----------
+
+def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None):
+    started = time.time()
+    repo_root, pr_dir = Path(repo_root), Path(pr_dir)
+    report, config = Report(), {}
+    if config_path is None and (repo_root / "project-gate.json").exists():
+        config_path = repo_root / "project-gate.json"
+    if config_path is not None:
+        config = load_json(report, "META", "META-00", Path(config_path), "專案設定") or {}
+    meta = load_json(report, "META", "META-01", pr_dir / "change-meta.json", "改動分級")
+    actual_mode = decide_mode(report, meta, mode)
+    if actual_mode and changed_files is not None:
+        check_changed_files(report, changed_files, pr_dir, repo_root, actual_mode, config)
+    if actual_mode == "minor":
+        card = load_json(report, "MINOR", "MINOR-01", pr_dir / "short-card.json", "小改動短卡")
+        check_change_id(report, meta, {"short-card.json": card})
+        if card is not None:
+            check_minor(report, card)
+        check_markers(report, "MINOR", "MINOR-06", {"change-meta.json": meta, "short-card.json": card})
+    elif actual_mode == "major":
+        data = {gate: load_json(report, gate, gate.replace("GATE", "G") + "-00", pr_dir / name, GATE_NAMES[gate])
+                for gate, name in GATE_FILES.items()}
+        artifacts = {name: data[gate] for gate, name in GATE_FILES.items()}
+        check_change_id(report, meta, artifacts)
+        if data["GATE1"] is not None:
+            check_gate1(report, data["GATE1"])
+        if data["GATE2"] is not None:
+            check_gate2(report, data["GATE2"], data["GATE1"] or {}, repo_root, config)
+        check_markers(report, "GATE2", "G2-09", dict(artifacts, **{"change-meta.json": meta}))
+        if data["GATE3"] is not None:
+            check_gate3(report, data["GATE3"])
+        if data["GATE4"] is not None:
+            check_gate4(report, data["GATE4"], repo_root)
+    failed = [c for c in report.checks if not c["passed"]]
+    return {
+        "result": "PASS" if report.passed else "FAIL",
+        "mode": actual_mode or "unknown",
+        "total_checks": len(report.checks),
+        "failed_checks": len(failed),
+        "duration_ms": int((time.time() - started) * 1000),
+        "known_limitations": [MODEL_LIMIT_NOTE],
+        "checks": report.checks,
+    }
+
+
+def to_markdown(result):
+    passed = result["result"] == "PASS"
+    size = {"minor": "小改動", "major": "大改動"}.get(result["mode"], "無法判斷")
+    lines = ["## 四關檢查：%s" % ("通過" if passed else "未通過"), ""]
+    if passed:
+        lines.append("%s，%d 項檢查全部通過。" % (size, result["total_checks"]))
+    else:
+        lines.append("%s，%d 項檢查中有 %d 項沒過。修好下列項目後推送到同一個分支，會自動重新檢查。"
+                     % (size, result["total_checks"], result["failed_checks"]))
+    for gate, title in GATE_NAMES.items():
+        checks = [c for c in result["checks"] if c["gate"] == gate]
+        if not checks:
+            continue
+        bad = [c for c in checks if not c["passed"]]
+        lines += ["", "### %s：%s" % (title, "通過" if not bad else "%d 項沒過" % len(bad))]
+        for number, c in enumerate(bad, 1):
+            lines.append("%d. **%s**（規則 %s）" % (number, c["reason"], c["rule_id"]))
+            if c["field"]:
+                lines.append("   - 欄位：`%s`" % c["field"].replace("`", ""))
+            if c["how_to_fix"]:
+                lines.append("   - 修法：%s" % c["how_to_fix"])
+    if result["mode"] == "major":
+        lines += ["", "> " + MODEL_LIMIT_NOTE]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="四道硬關卡驗證器")
+    parser.add_argument("--repo-root", required=True)
+    parser.add_argument("--pr-dir", required=True)
+    parser.add_argument("--config")
+    parser.add_argument("--mode", choices=("auto", "minor", "major"), default="auto")
+    parser.add_argument("--changed-files", help="文字檔，每行一個這次改動的檔案路徑（相對於 repo）")
+    parser.add_argument("--json-out")
+    parser.add_argument("--md-out")
+    args = parser.parse_args(argv)
+    changed = None
+    if args.changed_files:
+        text = Path(args.changed_files).read_text(encoding="utf-8")
+        changed = [line.strip() for line in text.splitlines() if line.strip()]
+    result = run(args.repo_root, args.pr_dir, args.config, args.mode, changed)
+    markdown = to_markdown(result)
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.md_out:
+        Path(args.md_out).write_text(markdown, encoding="utf-8")
+    print(markdown)
+    return 0 if result["result"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

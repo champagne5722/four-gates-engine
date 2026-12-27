@@ -1,0 +1,39 @@
+name: 四關檢查
+description: 執行四道硬關卡，輸出 JSON 與白話 Markdown 報告；不通過時結束碼為 1
+inputs:
+  repo_root:
+    description: 被檢查的 repo 路徑
+    required: true
+  pr_dir:
+    description: 交件資料夾（相對於 repo_root）
+    required: true
+  config_path:
+    description: 專案設定檔（相對於 repo_root）
+    required: true
+  json_out:
+    description: JSON 結果檔
+    required: true
+  md_out:
+    description: Markdown 報告檔
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REPO_ROOT: ${{ inputs.repo_root }}
+        PR_DIR: ${{ inputs.pr_dir }}
+        CONFIG_PATH: ${{ inputs.config_path }}
+        JSON_OUT: ${{ inputs.json_out }}
+        MD_OUT: ${{ inputs.md_out }}
+      run: |
+        extra=()
+        # PR 事件簽出的是合併後版本，第一個父節點就是目標分支。
+        if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+          git -C "$REPO_ROOT" -c core.quotePath=false diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
+          extra=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+        fi
+        python3 -I "$ACTION_PATH/../../engine/verify_gates.py" \
+          --repo-root "$REPO_ROOT" --pr-dir "$REPO_ROOT/$PR_DIR" --config "$REPO_ROOT/$CONFIG_PATH" \
+          --json-out "$JSON_OUT" --md-out "$MD_OUT" "${extra[@]}"
