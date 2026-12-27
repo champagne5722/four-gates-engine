@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
   pull-requests: write
 
 jobs:
@@ -69,6 +70,7 @@ AGENTS_MD = """# @NAME@
 
 沒做的事不可以填成做過。`true`、`PASS`、CEO 原話、盲審原文，都要真的發生才填。
 
+- 大改動要填 `handoff_issue`，寫法見「換棒與交接」。
 - 每個 PR 取一個新的 `change_id`，每份交件都填同一個值，而且都要在這個 PR 更新過。
 - 主要指標要有數字與單位，並列出不能因此變差的數字。
 - 沒問過的假設不可當成已決定；碰到新流程、商業價值或不可逆的改動，先取得 CEO 核准。
@@ -93,7 +95,43 @@ AGENTS_MD = """# @NAME@
 
 `changes/error-history.json` 記錄過去的錯誤與次數。同一個錯誤累計 2 次，或一次就造成高損失，必須補一個真的會擋下它的測試。
 
-這次的錯誤先填在 `gate4-error-shift-left.json`；PR 合併後，再把次數加進歷史檔。同一個 PR 兩邊都寫會重複計算。
+這次的錯誤先填在 `gate4-error-shift-left.json`；PR 合併後，再把次數加進歷史檔。同一個 PR 兩邊都寫會重複計算。改歷史檔要走大改動。
+
+## 換棒與交接（30 萬內文規則）
+
+一個工作視窗以 30 萬內文為上限。碰到任一情況，就收完手邊這一步，換一個新對話接手：
+
+1. 跨大階段：對齊、規格原型、實作自測、獨立盲審、修補複驗、出報告。
+2. 這一棒讀寫超過 15 到 20 個檔案，或連續超過 10 到 15 步。
+3. 主對話完成大里程碑，或接近 25 到 30 萬內文。
+4. 系統自動壓縮過對話。
+
+每一棒結束都要推送分支（沒做完先開草稿 PR），並直接改寫議題頂樓的 7 欄接力卡，不要只留在留言。新對話只看頂樓就要能接手，不必重問背景。
+
+大改動要在 `change-meta.json` 的 `handoff_issue` 填這個 repo 裡開著的議題（編號或網址）。檢查會讀議題頂樓，下列 7 欄缺一欄、留空、還有未查證的內容，或第 3 欄不是這次的分支與 PR，都會擋下。只改議題不會自動重跑檢查，改完要重跑一次或再推送。
+
+```markdown
+### 1. 目標與不可逆決定
+（要做到什麼、數字目標、不能變差的數字；已經拍板不能改的決定）
+
+### 2. 目前階段
+（對齊／規格原型／實作自測／獨立盲審／修補複驗／出報告）
+
+### 3. 分支與 PR 位置
+（分支名稱、PR 編號與網址）
+
+### 4. 已完成項目與證據
+（做完什麼，附測試結果或連結）
+
+### 5. 未完成項目與下一步
+（照順序寫，下一個人看完就能動手）
+
+### 6. 已踩過的坑與排除方案
+（試過哪些不行、為什麼、改用什麼；沒有就寫「無」）
+
+### 7. 現在等誰
+（等誰做什麼）
+```
 
 ## 給 CEO 的正式報告
 
@@ -111,7 +149,12 @@ CLAUDE_MD = """@AGENTS.md
 2. 固定選項只用 `AGENTS.md` 表格列出的值。
 3. 知識檔指紋重新計算過，兩處一致。
 4. 查過 `changes/error-history.json`：同一個錯誤再犯，就先補測試。
-5. 專案做法以 `project-gate.json` 的 `work_method` 為準；正式報告與圖表照 `AGENTS.md` 的標準。
+5. 大改動已填 `handoff_issue`，議題頂樓的 7 欄接力卡是最新狀態。
+6. 專案做法以 `project-gate.json` 的 `work_method` 為準；正式報告與圖表照 `AGENTS.md` 的標準。
+
+## 什麼時候換新對話
+
+以 30 萬內文為上限。跨大階段、讀寫超過 15 到 20 個檔案或連續超過 10 到 15 步、完成大里程碑或接近 25 到 30 萬內文、系統自動壓縮過對話，碰到任一項就換棒。先推送分支、更新議題頂樓的 7 欄接力卡（格式見 `AGENTS.md`），再停下來。
 """
 
 GLOSSARY_MD = """# 名詞表
@@ -162,7 +205,8 @@ def build_files(name, engine_repo, engine_sha, method):
             "project_name": name,
             "knowledge_dir": "knowledge",
             "must_cite": ["knowledge/domain-glossary.md", "knowledge/business-rules.md"],
-            "major_only_paths": ["knowledge/", "src/", ".github/", "project-gate.json"],
+            "major_only_paths": ["knowledge/", "src/", ".github/", "project-gate.json",
+                                 "changes/error-history.json"],
             "error_history_path": "changes/error-history.json",
             "work_method": method,
         }),

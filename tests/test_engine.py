@@ -1,6 +1,7 @@
 """引擎測試：每條規則都同時驗證「該過的過」與「該擋的擋」。"""
 import copy
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -130,8 +131,8 @@ class GateCase(unittest.TestCase):
     def write(self, name, data):
         (self.pr / name).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-    def major(self, **kwargs):
-        self.write("change-meta.json", {"change_id": "c-1", "mode": "major"})
+    def major(self, meta=None, **kwargs):
+        self.write("change-meta.json", dict({"change_id": "c-1", "mode": "major", "handoff_issue": 1}, **(meta or {})))
         for name, data in zip(vg.GATE_FILES.values(), self.gates):
             self.write(name, data)
         return vg.run(self.repo, self.pr, **kwargs)
@@ -396,7 +397,7 @@ class Gate2Tests(GateCase):
 
     def test_markers_blocked_in_meta_and_card(self):
         self.major()
-        self.write("change-meta.json", {"change_id": "c-1", "mode": "major", "title": "待確認"})
+        self.write("change-meta.json", {"change_id": "c-1", "mode": "major", "handoff_issue": 1, "title": "待確認"})
         self.assert_blocked(vg.run(self.repo, self.pr), "G2-09")
         self.assert_blocked(self.minor({"verification_evidence": "尚未查證"}), "MINOR-06")
 
@@ -553,6 +554,156 @@ class ErrorHistoryTests(GateCase):
     def test_projects_without_history_are_unchanged(self):
         rules = {c["rule_id"] for c in self.major()["checks"]}
         self.assertNotIn("G4-00H", rules)
+
+
+CARD_BODY = "\n\n".join("### %d. %s\n- 內容 %d" % (n, name, n) for n, name in enumerate(vg.HANDOFF_FIELDS, 1))
+PLACE = "- 內容 3"
+
+
+def issue(**changes):
+    return dict({"status": "ok", "number": 1, "state": "open", "is_pull_request": False, "body": CARD_BODY}, **changes)
+
+
+class HandoffTests(GateCase):
+    def check(self, body=CARD_BODY, **kwargs):
+        return self.major(handoff_issue_data=issue(body=body), **kwargs)
+
+    def reason(self, result, rule):
+        return next(c["reason"] for c in result["checks"] if c["rule_id"] == rule)
+
+    def test_issue_must_be_filled(self):
+        base = "https://github.com/owner/repo/"
+        for value in ("", "  ", None, 0, -1, True, 1.0, "1", [1], base + "pull/1", base + "issues/0", base + "issues/1/",
+                      base + "issues/1#x", base + "issues/1\n", "http://github.com/owner/repo/issues/1"):
+            with self.subTest(value=value):
+                self.assert_blocked(self.major({"handoff_issue": value}), "META-08")
+        self.major()
+        self.write("change-meta.json", {"change_id": "c-1", "mode": "major"})
+        self.assert_blocked(vg.run(self.repo, self.pr), "META-08")
+        for value in (1, 27, base + "issues/27"):
+            with self.subTest(value=value):
+                self.assertEqual(self.major({"handoff_issue": value})["result"], "PASS")
+        self.assertEqual(vg.parse_handoff_issue(base + "issues/27"), ("owner/repo", 27))
+        self.assertEqual(vg.parse_handoff_issue(3), (None, 3))
+
+    def test_minor_does_not_need_an_issue(self):
+        result = self.minor(handoff_issue_data={"status": "not_found"}, head_branch="x", pr_number="1")
+        self.assertEqual(result["result"], "PASS")
+
+    def test_issue_must_be_usable(self):
+        self.assertEqual(self.major(handoff_issue_data=issue())["result"], "PASS")
+        reasons = set()
+        for data in ({"status": "not_found"}, {"status": "wrong_repo"}, {"status": "error"}, issue(is_pull_request=True),
+                     issue(state="closed"), {}):
+            with self.subTest(data=data):
+                result = self.major(handoff_issue_data=data)
+                self.assertEqual(self.failed(result), {"META-09"})
+                reasons.add(self.reason(result, "META-09"))
+        self.assertEqual(len(reasons), 6)
+        for data in ([], "x", {"status": []}, issue(is_pull_request=None), issue(state=None)):
+            with self.subTest(data=data):
+                self.assertEqual(self.failed(self.major(handoff_issue_data=data)), {"META-09"})
+
+    def test_missing_fields_are_named(self):
+        for name in vg.HANDOFF_FIELDS:
+            with self.subTest(name=name):
+                result = self.check(CARD_BODY.replace(name, "別的標題"))
+                self.assertEqual(self.failed(result), {"META-10"})
+                self.assertIn("缺少欄位：「%s」" % name, self.reason(result, "META-10"))
+        for body in ("", None, 3):
+            self.assertEqual(self.failed(self.check(body)), {"META-10"})
+
+    def test_empty_fields_are_named(self):
+        for text in ("", "<!-- 之後補 -->", "<!--\n多行\n-->", "-", "- \n*\n+", "1.", "- [ ]\n- [x]", "---", "***", "。"):
+            with self.subTest(text=text):
+                result = self.check(CARD_BODY.replace("- 內容 5", text))
+                self.assertEqual(self.failed(result), {"META-10"})
+                self.assertIn("沒有內容：「未完成項目與下一步」", self.reason(result, "META-10"))
+
+    def test_unresolved_fields_are_named(self):
+        for marker in ("尚未查證", "待確認", "UNVERIFIED", "TBD"):
+            with self.subTest(marker=marker):
+                result = self.check(CARD_BODY.replace("- 內容 6", "- 原因" + marker))
+                self.assertEqual(self.failed(result), {"META-10"})
+                self.assertIn("未查證的內容：「已踩過的坑與排除方案」", self.reason(result, "META-10"))
+
+    def test_heading_styles(self):
+        plain = "\n".join("## %s\n內容" % name for name in vg.HANDOFF_FIELDS)
+        nested = "\n".join("## %d、%s\n### 小標\n內容" % (n, name) for n, name in enumerate(vg.HANDOFF_FIELDS, 1))
+        for body in (plain, nested, "前言\n\n" + CARD_BODY, CARD_BODY.replace("\n", "\r\n"), CARD_BODY + "\n## 附錄\nTBD"):
+            with self.subTest(body=body[:20]):
+                self.assertEqual(self.failed(self.check(body)), set())
+
+    def test_hidden_or_quoted_card_does_not_count(self):
+        for body in ("<!--\n%s\n-->" % CARD_BODY, "```\n%s\n```" % CARD_BODY, "<!-- " + CARD_BODY):
+            with self.subTest(body=body[:5]):
+                self.assertEqual(self.failed(self.check(body)), {"META-10"})
+
+    def test_card_must_point_to_this_change(self):
+        for text, ok in (("分支 `feat/a`", True), ("分支feat/a。", True), ("PR #12", True),
+                         ("https://github.com/o/r/pull/12", True), ("分支 feat/b", False), ("feat/a-old", False),
+                         ("PR #123", False), ("PR #1", False), ("/pull/120", False)):
+            with self.subTest(text=text):
+                result = self.check(CARD_BODY.replace(PLACE, text), head_branch="feat/a", pr_number="12")
+                self.assertEqual(self.failed(result), set() if ok else {"META-11"})
+        self.assertEqual(self.failed(self.check(CARD_BODY.replace(PLACE, "feat/a"), head_branch="feat/a")), set())
+        self.assertEqual(self.failed(self.check(CARD_BODY.replace(PLACE, "#12"), pr_number=12)), set())
+        self.assertEqual(self.failed(self.check(head_branch="(", pr_number="")), {"META-11"})
+
+    def test_command_line(self):
+        self.major()
+        path = self.repo / "issue.json"
+        args = ["--repo-root", str(self.repo), "--pr-dir", str(self.pr), "--json-out", str(self.repo / "r.json"),
+                "--handoff-issue-json", str(path), "--head-branch", "feat/a", "--pr-number", "12"]
+        good = json.dumps(issue(body=CARD_BODY.replace(PLACE, "#12")), ensure_ascii=False)
+        for text, rules in ((good, set()), ("{壞掉", {"META-09"}), ("null", {"META-09"}), (None, {"META-09"})):
+            with self.subTest(text=text):
+                path.unlink() if text is None else path.write_text(text, encoding="utf-8")
+                self.assertEqual(vg.main(args), 1 if rules else 0)
+                self.assertEqual(self.failed(json.loads((self.repo / "r.json").read_text(encoding="utf-8"))), rules)
+
+
+class FetchIssueTests(GateCase):
+    """用假的 gh 指令驗證雲端讀取步驟，不連網。"""
+
+    def fetch(self, stdout="", stderr="", code=0, meta=None):
+        folder = self.repo / "bin"
+        folder.mkdir(exist_ok=True)
+        (folder / "out").write_text(stdout, encoding="utf-8")
+        (folder / "err").write_text(stderr, encoding="utf-8")
+        gh = folder / "gh"
+        gh.write_text('#!/bin/sh\necho "$@" > "$0.args"\ncat "${0%%/*}/out"\ncat "${0%%/*}/err" >&2\nexit %d\n' % code,
+                      encoding="utf-8")
+        gh.chmod(0o755)
+        self.write("change-meta.json", dict({"mode": "major", "handoff_issue": 7}, **(meta or {})))
+        out = self.repo / "issue.json"
+        if out.exists():
+            out.unlink()
+        subprocess.run([sys.executable, "-I", str(ROOT / "engine/fetch_handoff_issue.py"), "--meta",
+                        str(self.pr / "change-meta.json"), "--repo", "Owner/repo", "--out", str(out)], check=True,
+                       env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]))
+        return json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+
+    def test_fetch(self):
+        raw = {"number": 7, "state": "open", "body": None, "repository_url": "https://api.github.com/repos/owner/repo"}
+        url = "https://github.com/%s/issues/7"
+        self.assertEqual(self.fetch(json.dumps(raw)),
+                         {"status": "ok", "number": 7, "state": "open", "is_pull_request": False, "body": ""})
+        self.assertEqual((self.repo / "bin/gh.args").read_text(encoding="utf-8").strip(), "api repos/Owner/repo/issues/7")
+        self.assertTrue(self.fetch(json.dumps(dict(raw, pull_request={})))["is_pull_request"])
+        self.assertEqual(self.fetch(json.dumps(raw), meta={"handoff_issue": url % "owner/REPO"})["status"], "ok")
+        for expected, options in (
+                ("wrong_repo", {"meta": {"handoff_issue": url % "other/repo"}}),
+                ("wrong_repo", {"stdout": json.dumps(dict(raw, repository_url="https://api.github.com/repos/owner/moved"))}),
+                ("not_found", {"stderr": "gh: Not Found (HTTP 404)", "code": 1}),
+                ("error", {"stderr": "gh: Server Error (HTTP 500)", "code": 1}),
+                ("error", {"stdout": "<html>"}), ("error", {"stdout": "[]"})):
+            with self.subTest(expected=expected, options=options):
+                self.assertEqual(self.fetch(**options), {"status": expected})
+
+    def test_nothing_is_fetched_when_not_needed(self):
+        for meta in ({"mode": "minor"}, {"handoff_issue": 0}, {"handoff_issue": "x"}):
+            self.assertIsNone(self.fetch(meta=meta))
 
 
 class OutputTests(GateCase):

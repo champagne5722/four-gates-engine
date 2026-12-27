@@ -43,7 +43,7 @@ def fill_major(repo, change_id="c-1"):
     prototype.write_text("<html>", encoding="utf-8")
     gates[3] = {"no_errors_confirmed": True, "errors": []}
     pr = repo / "changes/current"
-    write_json(pr / "change-meta.json", {"change_id": change_id, "mode": "major"})
+    write_json(pr / "change-meta.json", {"change_id": change_id, "mode": "major", "handoff_issue": 1})
     for name, data in zip(vg.GATE_FILES.values(), gates):
         write_json(pr / name, dict(data, change_id=change_id))
 
@@ -138,6 +138,10 @@ class S2NewProjectFromZero(TempCase):
         workflow = (self.repo / ".github/workflows/gates.yml").read_text(encoding="utf-8")
         self.assertIn("uses: owner/four-gates-engine/.github/workflows/four-gates-check.yml@%s\n" % SHA, workflow)
         self.assertIn("engine_ref: %s\n" % SHA, workflow)
+        self.assertIn("  issues: read\n", workflow)
+        guide = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
+        template = guide.split("```markdown\n", 1)[1].split("```", 1)[0]
+        self.assertEqual(list(vg.parse_handoff_card(template)), list(vg.HANDOFF_FIELDS))
         self.assertEqual(json.loads((self.repo / "project-gate.json").read_text(encoding="utf-8"))["project_name"],
                          "庫存盤點提醒系統")
         smoke = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=str(self.repo),
@@ -196,7 +200,7 @@ class S3SwapMethodAndEntry(TempCase):
                     (repo / "CLAUDE.md").unlink()
                     (repo / "ENTRY.md").write_text("規則見 AGENTS.md（%s）\n" % entry, encoding="utf-8")
                     fill_major(repo)
-                    meta = {"change_id": "c-1", "mode": "major", "handoff_source": entry}
+                    meta = {"change_id": "c-1", "mode": "major", "handoff_issue": 1, "handoff_source": entry}
                     write_json(repo / MAJOR_FILES[0], meta)
                     self.assertEqual(failed(check(repo, MAJOR_FILES)), set())
                     # 標準沒有跟著放寬：缺盲審一樣擋下
@@ -241,6 +245,11 @@ class S4MinorModeBypass(TempCase):
         self.assertEqual(failed(result), {"META-05"})
         # 對照組：沒有 --no-renames 時，舊路徑會消失，這正是原本的漏洞。
         self.assertNotIn("src/order_change_guard.py", self.git("diff", "-M", "--name-only", "HEAD^1", "HEAD"))
+
+    def test_error_history_needs_major(self):
+        self.init()
+        fill_minor(self.repo)
+        self.assertEqual(failed(check(self.repo, MINOR_FILES + ["changes/error-history.json"])), {"META-05"})
 
     def test_touching_ceo_risk_is_blocked(self):
         self.init()

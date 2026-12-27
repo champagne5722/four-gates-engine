@@ -16,6 +16,15 @@ inputs:
   md_out:
     description: Markdown 報告檔
     required: true
+  github_token:
+    description: 讀交接議題用的權杖（只需要 issues read）
+    default: ""
+  head_branch:
+    description: 這次 PR 的分支名稱
+    default: ""
+  pr_number:
+    description: 這次 PR 的編號
+    default: ""
 runs:
   using: composite
   steps:
@@ -27,6 +36,9 @@ runs:
         CONFIG_PATH: ${{ inputs.config_path }}
         JSON_OUT: ${{ inputs.json_out }}
         MD_OUT: ${{ inputs.md_out }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        HEAD_BRANCH: ${{ inputs.head_branch }}
+        PR_NUMBER: ${{ inputs.pr_number }}
       run: |
         extra=()
         # PR 事件簽出的是合併後版本，第一個父節點就是目標分支。
@@ -34,6 +46,15 @@ runs:
           # --no-renames：改名要同時列出舊路徑與新路徑，否則把核心檔搬走就能冒充小改動。
           git -C "$REPO_ROOT" -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
           extra=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          if [ -n "$GH_TOKEN" ]; then
+            issue_json="$RUNNER_TEMP/handoff-issue.json"
+            rm -f "$issue_json"
+            python3 -I "$ACTION_PATH/../../engine/fetch_handoff_issue.py" \
+              --meta "$REPO_ROOT/$PR_DIR/change-meta.json" --repo "$GITHUB_REPOSITORY" --out "$issue_json"
+            if [ -f "$issue_json" ]; then extra+=("--handoff-issue-json=$issue_json"); fi
+            if [ -n "$HEAD_BRANCH" ]; then extra+=("--head-branch=$HEAD_BRANCH"); fi
+            if [ -n "$PR_NUMBER" ]; then extra+=("--pr-number=$PR_NUMBER"); fi
+          fi
         fi
         python3 -I "$ACTION_PATH/../../engine/verify_gates.py" \
           --repo-root "$REPO_ROOT" --pr-dir "$REPO_ROOT/$PR_DIR" --config "$REPO_ROOT/$CONFIG_PATH" \

@@ -5,6 +5,9 @@
   python3 engine/verify_gates.py --repo-root <repo> --pr-dir <artifact_dir>
       [--config project-gate.json] [--mode auto|minor|major]
       [--changed-files <file>] [--json-out <file>] [--md-out <file>]
+      [--handoff-issue-json <file>] [--head-branch <name>] [--pr-number <num>]
+
+本檔不連網；議題內容由雲端流程先讀好，用 --handoff-issue-json 傳進來。
 
 結束碼：0 = 通過，1 = 未通過。
 """
@@ -111,6 +114,20 @@ PREMORTEM_ROLES = {
     "system_reality_checker": "系統現況查核者",
     "business_guardrail_auditor": "商業護欄稽核者",
 }
+
+
+HANDOFF_FIELDS = (
+    "目標與不可逆決定",
+    "目前階段",
+    "分支與 PR 位置",
+    "已完成項目與證據",
+    "未完成項目與下一步",
+    "已踩過的坑與排除方案",
+    "現在等誰",
+)
+HANDOFF_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/issues/([1-9][0-9]*)")
+HANDOFF_HEADING = re.compile(r"(#{2,3})\s*(?:\d+[.、)）]\s*)?(" + "|".join(HANDOFF_FIELDS) + r")\s*")
+BARE_BULLET = re.compile(r"\s*(?:[-*+]|\d+[.、)）])\s*(?:\[[ xX]\])?\s*")
 
 
 # ---------- 小工具 ----------
@@ -309,6 +326,87 @@ def check_change_id(report, meta, artifacts):
                          "`%s` 的代號 %s 和這次改動 %s 不同，可能是沿用舊交件"
                          % (name, show(data.get("change_id")), show(change_id)),
                          name + " 的 change_id", "依這次改動重填內容，再填 `change_id`：%s" % show(change_id))
+
+
+def parse_handoff_issue(value):
+    """回傳 (owner/repo 或 None, 議題編號)；格式不對回傳 None。"""
+    if is_int(value):
+        return (None, value) if value >= 1 else None
+    match = HANDOFF_URL.fullmatch(value) if isinstance(value, str) else None
+    return (match.group(1), int(match.group(2))) if match else None
+
+
+def parse_handoff_card(body):
+    """把議題頂樓拆成 {欄位名稱: 內容}；同名欄位只認最上面那一個。"""
+    lines = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL).splitlines()
+    sections, current, level, fenced = {}, None, 0, False
+    for line in lines:
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        heading = None if fenced else re.match(r"(#{1,6})\s", line)
+        field = None if fenced else HANDOFF_HEADING.fullmatch(line)
+        if field:
+            level = len(field.group(1))
+            current = field.group(2) if field.group(2) not in sections else None
+            if current:
+                sections[current] = []
+        elif heading and len(heading.group(1)) <= level:
+            current = None
+        elif current and not BARE_BULLET.fullmatch(line):
+            sections[current].append(line)
+    return {name: "\n".join(content) for name, content in sections.items()}
+
+
+def check_handoff_issue(report, meta, handoff_issue_data=None, head_branch=None, pr_number=None):
+    """大改動要綁一張開著的議題，頂樓有完整的 7 欄接力卡，換人接手才不會漏。"""
+    parsed = parse_handoff_issue(as_dict(meta).get("handoff_issue"))
+    if not report.check("META", "META-08", parsed is not None, "已填交接議題",
+                        "大改動要填 `handoff_issue`，目前沒填或格式不對：%s" % show(as_dict(meta).get("handoff_issue")),
+                        "change-meta.json 的 handoff_issue",
+                        "填議題編號（例如 12）或議題網址；不可填 PR 網址"):
+        return
+    if handoff_issue_data is None:
+        return
+    data = as_dict(handoff_issue_data)
+    reasons = {
+        "wrong_repo": "交接議題不在這個 repo",
+        "not_found": "找不到這張交接議題",
+        "error": "讀取交接議題失敗，無法確認內容",
+    }
+    problem = None
+    if data.get("status") != "ok":
+        problem = reasons.get(data.get("status") if isinstance(data.get("status"), str) else "", "交接議題的資料檔無法讀取或格式不對")
+    elif data.get("is_pull_request") is not False:
+        problem = "`handoff_issue` 指到的是 PR，不是議題"
+    elif data.get("state") != "open":
+        problem = "交接議題已經關閉，不能拿舊議題充當"
+    if not report.check("META", "META-09", problem is None, "交接議題存在而且開著", problem,
+                        "change-meta.json 的 handoff_issue",
+                        "改填這個 repo 裡開著的議題；若是讀取失敗，重跑檢查即可"):
+        return
+
+    body = data.get("body")
+    card = parse_handoff_card(body if isinstance(body, str) else "")
+    missing = [f for f in HANDOFF_FIELDS if f not in card]
+    empty = [f for f in HANDOFF_FIELDS if f in card and not is_text(card[f])]
+    unresolved = [f for f in HANDOFF_FIELDS if f in card and find_markers(card[f])]
+    parts = ["%s：%s" % (label, "、".join("「%s」" % f for f in names))
+             for label, names in (("缺少欄位", missing), ("沒有內容", empty), ("還有未查證的內容", unresolved)) if names]
+    report.check("META", "META-10", not parts, "議題頂樓的 7 欄接力卡完整",
+                 "議題頂樓的 7 欄接力卡不完整。" + "；".join(parts), "交接議題的頂樓主文",
+                 "直接改議題頂樓（不是留言），補齊後重跑檢查")
+
+    place = card.get(HANDOFF_FIELDS[2])
+    if place is None or not (head_branch or pr_number):
+        return
+    # 前後不能再接英數字，避免 #1 對到 #12、feat/a 對到 feat/a-old。
+    found = bool(head_branch) and re.search(
+        r"(?<![A-Za-z0-9_-])" + re.escape(str(head_branch)) + r"(?![A-Za-z0-9_/-])", place)
+    found = found or (bool(pr_number) and re.search(r"(?:#|/pull/)%s(?!\d)" % re.escape(str(pr_number)), place))
+    report.check("META", "META-11", found, "接力卡寫的是這次的分支或 PR",
+                 "接力卡的「%s」沒有這次的分支 %s 或 PR，可能是沿用不相干的舊議題"
+                 % (HANDOFF_FIELDS[2], show(head_branch or "")), "交接議題的「%s」" % HANDOFF_FIELDS[2],
+                 "在這一欄寫上這次的分支名稱或 PR 編號，再重跑檢查")
 
 
 def check_markers(report, gate, rule_id, artifacts):
@@ -763,7 +861,8 @@ def check_gate4(report, data, repo_root, config):
 
 # ---------- 主流程與輸出 ----------
 
-def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None):
+def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
+        handoff_issue_data=None, head_branch=None, pr_number=None):
     started = time.time()
     repo_root, pr_dir = Path(repo_root), Path(pr_dir)
     report, config = Report(), {}
@@ -782,6 +881,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None):
             check_minor(report, card)
         check_markers(report, "MINOR", "MINOR-06", {"change-meta.json": meta, "short-card.json": card})
     elif actual_mode == "major":
+        check_handoff_issue(report, meta, handoff_issue_data, head_branch, pr_number)
         data = {gate: load_json(report, gate, gate.replace("GATE", "G") + "-00", pr_dir / name, GATE_NAMES[gate])
                 for gate, name in GATE_FILES.items()}
         artifacts = {name: data[gate] for gate, name in GATE_FILES.items()}
@@ -840,6 +940,9 @@ def main(argv=None):
     parser.add_argument("--config")
     parser.add_argument("--mode", choices=("auto", "minor", "major"), default="auto")
     parser.add_argument("--changed-files", help="文字檔，每行一個這次改動的檔案路徑（相對於 repo）")
+    parser.add_argument("--handoff-issue-json", help="交接議題的內容（JSON 檔）；沒給就只檢查有沒有填議題")
+    parser.add_argument("--head-branch", help="這次 PR 的分支名稱")
+    parser.add_argument("--pr-number", help="這次 PR 的編號")
     parser.add_argument("--json-out")
     parser.add_argument("--md-out")
     args = parser.parse_args(argv)
@@ -847,7 +950,15 @@ def main(argv=None):
     if args.changed_files:
         text = Path(args.changed_files).read_text(encoding="utf-8")
         changed = [line.strip() for line in text.splitlines() if line.strip()]
-    result = run(args.repo_root, args.pr_dir, args.config, args.mode, changed)
+    handoff = None
+    if args.handoff_issue_json:
+        try:
+            handoff = json.loads(Path(args.handoff_issue_json).read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            handoff = {}
+        handoff = {} if handoff is None else handoff
+    result = run(args.repo_root, args.pr_dir, args.config, args.mode, changed,
+                 handoff, args.head_branch, args.pr_number)
     markdown = to_markdown(result)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
