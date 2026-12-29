@@ -1279,7 +1279,7 @@ def opening(result, bad):
                     % ("、".join("`%s`" % n for n in updated), folder + META_FILE))
         return ["**這是上一張的檢查表，這張還沒填%s。**" % ("完" if updated else ""), "", text + code] + sheet_guide(sheet, bad)
     if sheet["state"] == "missing":
-        text = "每張改動都要附交件檔，放在 `%s`；目前找不到 `%s`。" % (folder, folder + META_FILE)
+        text = "這張要附交件檔，放在 `%s`；目前找不到 `%s`。" % (folder, folder + META_FILE)
         return ["**這張還沒有檢查表。**", "", text + code] + sheet_guide(sheet, bad)
     if sheet["state"] == "partial":
         old = len(stale) - len(sheet["absent"])
