@@ -83,8 +83,9 @@ def collect(root, base, config_path, caller=None):
         base = git(root, "rev-parse", "--verify", "--quiet", base + "^{commit}").decode("ascii").strip()
         tree, head_tree = list_tree(root, base), list_tree(root, "HEAD")
         target = read_json(root, tree, config_path)
-        # 設定檔換位置時，新位置在目標分支一定不存在；再看一次預設位置，免得原本的清單跟著消失。
-        previous = read_json(root, tree, DEFAULT_CONFIG)
+        # 使用中的設定在目標分支不存在，才可能是換了位置，這時再看預設位置，免得原本的標準跟著消失。
+        # 使用中的設定存在時，預設位置那份就是沒在用的，完全不看。
+        previous = read_json(root, tree, DEFAULT_CONFIG) if target["state"] == "missing" else {"state": "missing"}
         # 兩個版本設定的歷史檔都查，改路徑也不能把次數歸零。
         settings = [item.get("data") for item in (target, previous, read_json(root, head_tree, config_path))]
         paths = {c["error_history_path"] for c in settings
