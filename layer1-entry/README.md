@@ -78,4 +78,4 @@ permissions:
   pull-requests: write
 ```
 
-規則代號：META-08 沒填議題；META-09 議題不能用；META-10 接力卡不完整；META-11 不是這次的分支或 PR。
+規則代號：META-08 沒填議題；META-09 議題不能用；META-10 接力卡不完整；META-11 不是這次的分支或 PR；META-12 讀不到目標分支的檢查標準。

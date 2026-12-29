@@ -77,7 +77,7 @@ class FlowCase(unittest.TestCase):
 
     def commit(self, message):
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", message)
+        self.git("commit", "-q", "--allow-empty", "-m", message)
 
     def put(self, name, content):
         path = self.repo / name
@@ -131,14 +131,8 @@ class FlowCase(unittest.TestCase):
         scenarios.fill_minor(self.repo)
         return self.check(**options)
 
-    def major(self, config=None, **options):
-        saved = self.repo / "project-gate.json"
-        if not saved.exists():
-            self.put("project-gate.json", config or CONFIG)
-            scenarios.fill_major(self.repo)
-            saved.unlink()
-        else:
-            scenarios.fill_major(self.repo)
+    def major(self, **options):
+        scenarios.fill_major(self.repo)
         return self.check(**options)
 
     def reason(self, result, rule):
@@ -206,7 +200,7 @@ class FlowTests(FlowCase):
                 self.assertIn("project-gate.json", self.reason(result, "META-05"))
 
     def test_major_may_change_the_standard_and_report_says_so(self):
-        self.patch(major_only_paths=["src/"], must_cite=[])
+        self.patch(major_only_paths=["src/"], must_cite=["knowledge/notes.md"])
         self.assert_only(self.major())
         self.assertIn("這次改動了檢查標準", self.report)
         self.assertIn("billing/fees.py", self.report)
@@ -223,6 +217,18 @@ class FlowTests(FlowCase):
         self.assert_only(result, "META-05")
         self.assertIn("gate-settings.json", self.reason(result, "META-05"))
 
+    def test_moved_config_keeps_the_old_list_and_history(self):
+        moved = dict(CONFIG, major_only_paths=[], error_history_path=None)
+        (self.repo / "project-gate.json").unlink()
+        self.put("gate-settings.json", moved)
+        self.put("billing/fees.py", "fee = 0\n")
+        result = self.minor(config_path="gate-settings.json")
+        self.assert_only(result, "META-05")
+        self.assertIn("billing/fees.py", self.reason(result, "META-05"))
+        self.assertIn("設定檔換了位置", self.report)
+        self.assert_only(self.repeat_error(config_path="gate-settings.json"), "G4-03")
+        self.assertIn("必走大改動的路徑拿掉", self.report)
+
     def test_deleted_config(self):
         (self.repo / "project-gate.json").unlink()
         self.assert_only(self.minor(), "META-00", "META-05")
@@ -233,6 +239,18 @@ class FlowTests(FlowCase):
         result = self.minor(config_path="changes/error-history.json")
         self.assert_only(result, "META-05")
         self.assertIn(WORKFLOW, self.reason(result, "META-05"))
+
+    def test_nested_gate_workflow_needs_major(self):
+        """外層流程沒改，只改中間那一份：設定檔位置一樣會被換掉。"""
+        self.git("checkout", "-q", "main")
+        self.put(WORKFLOW, "on: pull_request\njobs:\n  a:\n    uses: ./.github/workflows/inner.yml\n")
+        self.put(".github/workflows/inner.yml", GATES)
+        self.commit("nested")
+        self.git("checkout", "-q", "-B", "feat/a")
+        self.put(".github/workflows/inner.yml", GATES.replace("four-gates-check.yml@SHA", "x.yml@SHA"))
+        result = self.minor()
+        self.assert_only(result, "META-05")
+        self.assertIn(".github/workflows/inner.yml", self.reason(result, "META-05"))
 
     def test_new_caller_workflow_needs_major(self):
         self.put(".github/workflows/other.yml", "on: pull_request\n")
@@ -252,15 +270,21 @@ class FlowTests(FlowCase):
         self.put("changes/error-history.json", {"errors": []})
         self.assert_only(self.minor(), "META-05")
 
-    def repeat_error(self):
+    def repeat_error(self, **options):
         """這次又犯 E-1，但沒有補自動檢查。"""
+        settings = self.repo / "project-gate.json"
+        present = settings.exists()
+        if not present:
+            self.put("project-gate.json", CONFIG)
         scenarios.fill_major(self.repo)
+        if not present:
+            settings.unlink()
         self.put("changes/current/gate4-error-shift-left.json", {
             "change_id": "c-1", "no_errors_confirmed": False,
             "errors": [{"id": "E-1", "trigger_condition": "重複借閱", "root_cause": "沒檢查", "category": "P3",
                         "occurrence_count": 1, "high_loss": False, "upgraded_to_check": False,
                         "new_check_or_test_ref": ""}]})
-        return self.check()
+        return self.check(**options)
 
     def test_error_history_cannot_be_reset_in_the_same_change(self):
         self.assert_only(self.repeat_error(), "G4-03")
@@ -367,10 +391,11 @@ class NotObjectTargetTests(BrokenTargetTests):
 
 
 class LinkTargetTests(BrokenTargetTests):
+    """git 裡連結檔的內容就是目標檔名；檔名取成 {} 時，不可以被讀成一份空設定。"""
     def prepare(self):
-        self.put("real.json", CONFIG)
+        self.put("{}", CONFIG)
         (self.repo / "project-gate.json").unlink()
-        (self.repo / "project-gate.json").symlink_to("real.json")
+        (self.repo / "project-gate.json").symlink_to("{}")
 
     def patch(self, **changes):
         self.put("README.md", "改字")
@@ -382,7 +407,7 @@ class EngineInputTests(base.GateCase):
 
     def test_wrong_types_in_this_version_are_blocked(self):
         for changes in ({"major_only_paths": "src/"}, {"major_only_paths": [1]}, {"must_cite": "knowledge/rules.md"},
-                        {"knowledge_dir": ["knowledge"]}):
+                        {"knowledge_dir": ["knowledge"]}, {"error_history_path": 3}):
             with self.subTest(changes=changes):
                 (self.repo / "project-gate.json").write_text(json.dumps(changes), encoding="utf-8")
                 self.assert_blocked(self.minor(), "META-00")
@@ -431,6 +456,9 @@ class WorkflowFileTests(unittest.TestCase):
         for name, value in (("base_branch", "github.base_ref"), ("default_branch", "github.event.repository.default_branch")):
             self.assertIn("%s: ${{ %s }}" % (name, value), workflow)
             self.assertIn("%s: ${{ inputs.%s }}" % (name.upper(), name), action)
+
+    def test_new_projects_recheck_when_the_target_branch_changes(self):
+        self.assertIn("types: [opened, synchronize, reopened, edited]", init_project.GATES_YML)
 
 
 if __name__ == "__main__":

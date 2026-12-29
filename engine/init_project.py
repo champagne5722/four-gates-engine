@@ -26,6 +26,8 @@ GATES_YML = """name: 四關檢查
 on:
   pull_request:
     branches: [main]
+    # edited：換目標分支時要重跑，否則綠燈是跟別的分支比出來的。
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -45,7 +47,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
@@ -62,7 +64,7 @@ AGENTS_MD = """# @NAME@
 1. 讀 `knowledge/domain-glossary.md` 與 `knowledge/business-rules.md`。規則以後者為準，要改規則先改它。
 2. 判斷大小，把 `changes/templates/` 需要的檔案複製到 `changes/current/`，並刪掉上一次留下的 JSON。
    - **小改動（minor）**：只改文字或樣式。填 `change-meta.json`、`short-card.json`。
-   - **大改動（major）**：其他全部，包括動到 `project-gate.json` 的 `major_only_paths`。填 `change-meta.json` 與四個 `gate*.json`。
+   - **大改動（major）**：其他全部，包括動到 `project-gate.json` 的 `major_only_paths`。設定檔、必引知識檔、錯誤歷史檔與四關流程檔不論有沒有列進去，都算大改動。清單以目標分支的版本為準，在同一個 PR 刪掉不算數。填 `change-meta.json` 與四個 `gate*.json`。
 3. 實作，執行 `python3 -m unittest discover -s tests`。
 4. 推分支、開 PR 到 `main`，照「四關檢查」留言的「欄位」與「修法」修到通過。
 
