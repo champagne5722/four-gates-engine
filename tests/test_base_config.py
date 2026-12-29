@@ -99,11 +99,15 @@ class FlowCase(unittest.TestCase):
         self.git("checkout", "-q", "--detach", "main")
         self.git("merge", "-q", "--no-ff", "-m", "merge", self.head)
         self.git("branch", "-f", "pr-merge")
+        self.git("checkout", "-q", self.head)
+        return self.run_flow("pr-merge", event, config_path, caller, base_ref)
+
+    def run_flow(self, ref, event="pull_request", config_path="project-gate.json", caller=WORKFLOW, base_ref="main"):
+        """淺層簽出某個版本，執行流程裡的腳本；它的前一個版本就是比對的基準。"""
         target = self.top / "target"
         shutil.rmtree(str(target), ignore_errors=True)
-        subprocess.run(["git", "clone", "-q", "--depth", "2", "--branch", "pr-merge", self.repo.as_uri(), str(target)],
+        subprocess.run(["git", "clone", "-q", "--depth", "2", "--branch", ref, self.repo.as_uri(), str(target)],
                        check=True, capture_output=True)
-        self.git("checkout", "-q", self.head)
         temp, tools = self.top / "temp", self.top / "bin"
         temp.mkdir(exist_ok=True)
         tools.mkdir(exist_ok=True)

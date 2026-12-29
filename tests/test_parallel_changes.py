@@ -3,6 +3,7 @@
 前半用真的 git 合併重現原本的衝突，再確認新做法不會；後半每一種繞法各一個測試。
 """
 import json
+import os
 import shutil
 import subprocess
 from unittest import mock
@@ -32,6 +33,31 @@ class TwoChangesCase(flow.FlowCase):
             shutil.rmtree(str(current))
             if keep.exists():
                 keep.rename(current)
+
+    def sheet(self, name, top="changes"):
+        """一份合格的小改動檢查表：{路徑: 內容}，只給 check_tree 用，不寫到磁碟。"""
+        return {"%s/%s/%s" % (top, name, file): json.dumps(dict(data, change_id=name), ensure_ascii=False)
+                for file, data in ((vg.META_FILE, {"mode": "minor"}), (vg.CARD_FILE, base.CARD))}
+
+    def check_tree(self, files, **options):
+        """直接在 git 裡組出這張改動的內容，不經過本機磁碟。
+
+        macOS 與 Windows 的磁碟不分大小寫，changes/OLD-1 會寫進 changes/old-1；GitHub 上的 git 則分得出來。
+        """
+        index = dict(os.environ, GIT_INDEX_FILE=str(self.top / "tree-index"))
+
+        def git(*args, text=None):
+            return subprocess.run(["git", "-C", str(self.repo), "-c", "core.ignorecase=false", "-c", "user.name=t",
+                                   "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"] + list(args), env=index,
+                                  input=text and text.encode("utf-8"), check=True, capture_output=True).stdout.decode().strip()
+
+        git("read-tree", "main")
+        for name, text in files.items():
+            git("update-index", "--add", "--cacheinfo", "100644,%s,%s" % (git("hash-object", "-w", "--stdin", text=text), name))
+        tree = git("write-tree")
+        head = git("commit-tree", tree, "-p", "main", "-m", "change")
+        git("branch", "-f", "tree-merge", git("commit-tree", tree, "-p", "main", "-p", head, "-m", "merge"))
+        return self.run_flow("tree-merge", **options)
 
     def start(self, branch, origin="main"):
         self.git("checkout", "-q", "-B", branch, origin)
@@ -236,9 +262,8 @@ class BypassTests(OwnFolderCase):
         self.assert_only(self.check(), "META-15")
 
     def test_same_name_in_another_case(self):
-        self.fill("OLD-1")
-        self.assert_only(self.check(), "META-14")
-        self.assertIn("用過", self.report)
+        self.assert_only(self.check_tree(self.sheet("OLD-1")), "META-14")
+        self.assertIn("只差大小寫", self.report)
 
     def test_odd_names(self):
         for name in ("a 1", "代號", ".a", "ａ-1", "a`1"):
