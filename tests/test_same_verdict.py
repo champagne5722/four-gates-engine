@@ -32,7 +32,8 @@ def load_baseline():
     if done.returncode:
         return None
     module = types.ModuleType("verify_gates_before")
-    exec(compile(done.stdout.decode("utf-8"), "verify_gates_before.py", "exec"), module.__dict__)
+    module.source = done.stdout.decode("utf-8")
+    exec(compile(module.source, "verify_gates_before.py", "exec"), module.__dict__)
     return module
 
 
@@ -51,6 +52,7 @@ class SameVerdictTests(unittest.TestCase):
         """重跑測試；seen 收集每次比對的結果，回報有幾次、涵蓋哪些沒過的規則。"""
         self.assertIsNotNone(OLD, "拿不到舊版引擎，無法對照")
         seen, different, new_run, new_check = [], [], vg.run, flow.FlowCase.check
+        new_init = scenarios.TempCase.init
 
         def compare(new, old, what):
             seen.append(new)
@@ -78,9 +80,21 @@ class SameVerdictTests(unittest.TestCase):
             compare(result, json.loads((case.top / "old.json").read_text(encoding="utf-8")), case.id())
             return result
 
+        def init(case, *extra, target=None, **options):
+            """新專案預設改用一筆一檔的錯誤歷史，舊引擎看不懂；對照時換回單一檔案，比的是同一份設定。"""
+            outcome = new_init(case, *extra, target=target, **options)
+            repo = Path(target or case.repo)
+            if outcome[0] == 0:
+                config = json.loads((repo / "project-gate.json").read_text(encoding="utf-8"))
+                config["error_history_path"] = "changes/error-history.json"
+                scenarios.write_json(repo / "project-gate.json", config)
+                scenarios.write_json(repo / "changes/error-history.json", {"errors": []})
+            return outcome
+
         suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in cases)
         outcome = unittest.TestResult()
         with mock.patch.object(vg, "run", run), mock.patch.object(flow.FlowCase, "check", check), \
+                mock.patch.object(scenarios.TempCase, "init", init), \
                 contextlib.redirect_stdout(io.StringIO()):
             suite.run(outcome)
         self.assertEqual(different, [])
@@ -95,9 +109,8 @@ class SameVerdictTests(unittest.TestCase):
                              scenarios.S1RepeatErrorAcrossPullRequests, scenarios.S2NewProjectFromZero,
                              scenarios.S3SwapMethodAndEntry, scenarios.S4MinorModeBypass, scenarios.S5StaleArtifacts,
                              scenarios.S6IrreversibleSchema, scenarios.S7KnowledgeWriteBack, at_least=500)
-        # 每一條規則都至少有一次沒過的對照，否則「一樣」只是沒測到。
-        source = (ROOT / "engine/verify_gates.py").read_text(encoding="utf-8")
-        rules = set(re.findall(r'"((?:META|MINOR|G[1-4])-\d\d[A-Z]?)"', source))
+        # 舊引擎的每一條規則都至少有一次沒過的對照，否則「一樣」只是沒測到。
+        rules = set(re.findall(r'"((?:META|MINOR|G[1-4])-\d\d[A-Z]?)"', OLD.source))
         self.assertGreater(len(rules), 60)
         self.assertEqual(rules - failed, set())
 

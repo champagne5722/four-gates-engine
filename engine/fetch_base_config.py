@@ -3,6 +3,7 @@
 
 用法：python3 engine/fetch_base_config.py --repo-root <repo> --base <目標分支的 commit> --config project-gate.json
           --out <file> [--caller-workflow <GITHUB_WORKFLOW_REF>] [--base-branch <name>] [--default-branch <name>]
+          [--pr-dir 'changes/*'] [--merge-queue]
 
 只讀 git 裡已提交的內容，不讀工作目錄，所以這張改動怎麼改檔都影響不到目標分支的版本。
 每個檔案都記下狀態：missing（不存在）、unreadable（讀不到）、bad_format（不是 JSON）、ok；
@@ -15,6 +16,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_gates import HISTORY_NOTES, SHARED_FOLDER, SHEET_FILES, TEMPLATE_FOLDER, count_history  # noqa: E402
 
 ENGINE_WORKFLOW = "four-gates-check"
 DEFAULT_CONFIG = "project-gate.json"
@@ -65,6 +69,58 @@ def read_json(root, tree, path):
         return {"state": "bad_format"}
 
 
+def read_history(root, tree, path):
+    """讀錯誤歷史。路徑以 / 結尾時是資料夾，裡面一筆一檔，全部合起來算；壞掉時指出是哪一個檔。"""
+    if not path.endswith("/"):
+        return dict(read_json(root, tree, path), path=path)
+    folder = posixpath.normpath(path) + "/"
+    names = sorted(n for n in tree if n.startswith(folder))
+    if not names:
+        state = read_json(root, tree, path)["state"]
+        return {"state": "missing" if state == "missing" else "unreadable", "path": path}
+    errors = []
+    for name in names:
+        if posixpath.basename(name) in HISTORY_NOTES:
+            continue
+        item = read_json(root, tree, name) if name.endswith(".json") else {"state": "bad_format"}
+        if item["state"] == "ok" and count_history(item["data"])[1]:
+            item = {"state": "bad_format"}
+        if item["state"] != "ok":
+            return {"state": item["state"], "path": name}
+        errors += item["data"]["errors"]
+    return {"state": "ok", "data": {"errors": errors}, "path": path}
+
+
+def change_folders(tree, head_tree, pr_dir):
+    """pr_dir 是 changes/* 時，列出每張改動自己的資料夾；其他寫法回傳 None，照原本的固定位置。
+
+    只看 git 裡兩個版本的檔案清單，不看工作目錄，也不相信交件檔自己寫的內容。
+    """
+    match = re.fullmatch(r"((?:[^/*]+/)+)\*/?", pr_dir or "")
+    if not match or posixpath.normpath(match.group(1)) + "/" != match.group(1) or match.group(1).startswith("../"):
+        return None
+    top, sheets = match.group(1), set(SHEET_FILES["minor"] + SHEET_FILES["major"])
+
+    def folders(files):
+        """直接放著交件檔的資料夾才算；更深一層的不算。"""
+        parts = [n[len(top):].split("/") for n in files if n.startswith(top)]
+        return {p[0] for p in parts if len(p) == 2 and p[1] in sheets} - {TEMPLATE_FOLDER}
+
+    changed = {n for n in set(tree) | set(head_tree) if tree.get(n) != head_tree.get(n)}
+    touched = {n[len(top):].split("/")[0] for n in changed if n.startswith(top)}
+    before, after = folders(tree) - {SHARED_FOLDER}, folders(head_tree) - {SHARED_FOLDER}
+    added = sorted(after - before)
+    return {
+        "added": added,
+        "old_touched": sorted(before & touched),
+        "reused": [n for n in added if n.lower() in {o.lower() for o in before}],
+        "links": sorted(n for n, (mode, _) in head_tree.items()
+                        if not mode.startswith("100") and any(n.startswith(top + a + "/") for a in added)),
+        # 只是刪掉舊的共用位置沒關係；內容還在 git 紀錄裡。
+        "shared_touched": any(n in head_tree for n in changed if n.startswith(top + SHARED_FOLDER + "/")),
+    }
+
+
 def gate_workflows(root, base, caller):
     """列出決定「怎麼檢查」的流程檔：這次觸發檢查的那一份，加上兩個版本裡提到四關流程的檔案。"""
     found = set()
@@ -78,7 +134,7 @@ def gate_workflows(root, base, caller):
     return sorted(found)
 
 
-def collect(root, base, config_path, caller=None):
+def collect(root, base, config_path, caller=None, pr_dir=""):
     try:
         base = git(root, "rev-parse", "--verify", "--quiet", base + "^{commit}").decode("ascii").strip()
         tree, head_tree = list_tree(root, base), list_tree(root, "HEAD")
@@ -90,8 +146,9 @@ def collect(root, base, config_path, caller=None):
         settings = [item.get("data") for item in (target, previous, read_json(root, head_tree, config_path))]
         paths = {c["error_history_path"] for c in settings
                  if isinstance(c, dict) and isinstance(c.get("error_history_path"), str)}
-        histories = [dict(read_json(root, tree, path), path=path) for path in sorted(paths)]
+        histories = [read_history(root, tree, path) for path in sorted(paths)]
         return {"status": "ok", "target": target, "previous": previous, "error_histories": histories,
+                "change_folders": change_folders(tree, head_tree, pr_dir),
                 "gate_workflows": gate_workflows(root, base, caller),
                 "links": sorted(links_in(tree) | links_in(head_tree))}
     except ReadError as error:
@@ -107,8 +164,12 @@ def main(argv=None):
     parser.add_argument("--caller-workflow", default="")
     parser.add_argument("--base-branch", default="")
     parser.add_argument("--default-branch", default="")
+    parser.add_argument("--pr-dir", default="", help="交件資料夾；寫成 changes/* 代表每張改動用自己的資料夾")
+    parser.add_argument("--merge-queue", action="store_true", help="在合併佇列執行：只找資料夾，不比對標準")
     args = parser.parse_args(argv)
-    data = collect(args.repo_root, args.base, args.config, args.caller_workflow)
+    data = collect(args.repo_root, args.base, args.config, args.caller_workflow, args.pr_dir)
+    if args.merge_queue:
+        data = {"status": "merge_group", "change_folders": data.get("change_folders")}
     data.update(base_branch=args.base_branch, default_branch=args.default_branch)
     Path(args.out).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return 0

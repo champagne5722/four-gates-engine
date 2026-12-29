@@ -59,6 +59,7 @@ jobs:
     uses: <owner>/four-gates-engine/.github/workflows/four-gates-check.yml@<完整 SHA>
     with:
       engine_ref: <完整 SHA>
+      pr_dir: changes/*  # 每張改動用自己的資料夾；不寫就是大家共用 changes/current/
 ```
 
 引擎還是私有 repo 時，要在引擎的 Settings → Actions → General → Access 開放給同一位擁有者的其他 repo。不需要另外設定金鑰。
@@ -68,7 +69,45 @@ jobs:
 - `knowledge_dir`：引用的知識檔必須在這個資料夾內
 - `must_cite`：大改動一定要引用的知識檔
 - `major_only_paths`：動到這些路徑就不能走小改動；把檔案改名搬走也算動到
-- `error_history_path`：跨 PR 的錯誤歷史檔。過去次數加上這次達 2 次，就必須變成自動檢查。這次的錯誤等 PR 合併後才寫進歷史，否則會重複計算
+- `error_history_path`：跨 PR 的錯誤歷史。可以是一個檔，也可以是資料夾（以 `/` 結尾，一筆一檔，次數自動加總）。過去次數加上這次達 2 次，就必須變成自動檢查。這次的錯誤等 PR 合併後才寫進歷史，否則會重複計算
+
+## 兩張改動同時開，不要互相衝突
+
+共用 `changes/current/` 時，每張改動都在改同一組檔，兩張同時開必定衝突。`gates.yml` 加上 `pr_dir: changes/*` 之後，每張改動用自己的資料夾：
+
+```text
+changes/
+  templates/                空白範本，不算改動
+  2026-01-31-fix-price/     這張改動的交件檔，資料夾名稱就是 change_id
+  2026-01-28-new-form/      以前合併的紀錄，不能改、不能刪、不能搬
+  error-history/            錯誤歷史，一筆一檔
+```
+
+引擎比對目標分支與這個 PR 的檔案清單，自己找出是哪一個資料夾，不看交件檔怎麼寫：
+
+| 規則 | 擋下什麼 |
+| --- | --- |
+| META-14 | 沒有新的交件資料夾、有兩個以上、還放在共用的舊位置、名稱不能用或已經用過、裡面有連結檔 |
+| META-15 | 動到別張已經合併的紀錄：改內容、加檔、刪掉、改名、搬走都算 |
+| META-16 | 資料夾名稱和 `change_id` 不同，例如把別張的資料夾複製過來用 |
+
+要留意：
+
+- **這是選用的。** 沒有加 `pr_dir` 的專案照舊用 `changes/current/`，結果完全不變。
+- **知識檔指紋：** 前一張沒有改知識檔，後一張就不用重算。前一張真的改了知識檔，後一張仍然要重新確認目標與方向，這是第 2 關的用意，不是衝突。
+- **要退回已合併的改動時，** 直接按 Revert 會連紀錄一起刪掉而被擋下。請保留那張的資料夾，另外開一個新資料夾說明為什麼退回。
+- **疊在另一張還沒合併的改動上時，** 目標分支要選那一張的分支；直接對 `main` 開會看到兩個資料夾而被擋下。
+- **合併佇列** 請用 merge 或 squash。用 rebase 而且一張有多個 commit 時，可能找不到資料夾而擋下。
+
+### 現有專案怎麼換過去
+
+用一張大改動完成：
+
+1. `gates.yml` 換成新的 SHA，加上 `pr_dir: changes/*`。
+2. 這張的交件檔直接放在 `changes/<這張的代號>/`。`changes/current/` 可以留著不動，也可以刪掉。
+3. 錯誤歷史要一起換的話，新增資料夾 `changes/error-history/`，把原本的歷史檔搬進去（例如 `before.json`，內容不用改），再把 `error_history_path` 改成 `changes/error-history/`；`major_only_paths` 有列舊檔名的也要改。過去的次數不會歸零。
+4. 換過去之前就開著的 PR，要把交件檔從 `changes/current/` 搬到自己的資料夾一次。
+5. 專案自己的 `AGENTS.md` 等說明如果寫著 `changes/current/`，也要跟著改。
 
 ## 檢查標準不能由被檢查的改動自己決定
 
@@ -160,6 +199,8 @@ jobs:
 小改動不需要議題。檢查程式本身不連網：雲端流程先讀好議題，再用 `--handoff-issue-json` 傳入；本機沒給這個檔案時，只檢查 META-08。
 
 ## 本機執行
+
+下面的 `changes/current` 是舊位置；已經換成每張一個資料夾的專案，改寫成 `changes/<代號>`。
 
 ```bash
 python3 engine/verify_gates.py --repo-root <專案> --pr-dir <專案>/changes/current

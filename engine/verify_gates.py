@@ -44,6 +44,13 @@ GATE_FILES = {
 META_FILE, CARD_FILE = "change-meta.json", "short-card.json"
 SHEET_FILES = {"minor": [META_FILE, CARD_FILE], "major": [META_FILE] + list(GATE_FILES.values())}
 
+# 每張改動用自己的資料夾時（--pr-dir changes/*），這兩個名字不是改動。
+TEMPLATE_FOLDER, SHARED_FOLDER = "templates", "current"
+FOLDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+PLACEHOLDER = "這張的代號"
+# 錯誤歷史用資料夾時，裡面可以放的說明檔；其他不是 .json 的檔一律擋下，避免副檔名打錯就漏算。
+HISTORY_NOTES = ("README.md", ".gitkeep")
+
 # 給沒看過這套流程的人：每個檔要寫什麼。
 FILE_HELP = {
     CARD_FILE: "改了什麼、怎麼確認沒問題",
@@ -389,6 +396,58 @@ def decide_mode(report, meta, override):
                  "指定以 %s 模式檢查" % override,
                  "檔案宣告為 major，不能用參數降級成 minor", "mode", "移除 --mode minor")
     return "major" if "major" in (override, declared) else "minor"
+
+
+def only_folder(base_data):
+    """這張改動自己的資料夾名稱；要剛好只有一個，否則回傳 None。"""
+    folders = as_dict(as_dict(base_data).get("change_folders"))
+    added = folders.get("added")
+    if not (isinstance(added, list) and len(added) == 1 and isinstance(added[0], str)) or folders.get("shared_touched"):
+        return None
+    return added[0] if FOLDER_NAME.fullmatch(added[0]) else None
+
+
+def check_folder(report, base_data, top):
+    """每張改動用自己的資料夾：找出是哪一個，並確認沒有動到別張的紀錄。回傳名稱，找不到回傳 None。"""
+    folders = as_dict(base_data).get("change_folders")
+    mine = "%s/%s/" % (top, PLACEHOLDER)
+    naming = "資料夾名稱就是這張的代號，用英文、數字、`-`、`_`，例如 `%s/2026-01-31-fix-price/`" % top
+    if not isinstance(folders, dict):
+        if any(not c["passed"] for c in report.checks if c["rule_id"] == "META-12"):
+            return None  # 讀不到目標分支，前面已經講了
+        report.check("META", "META-14", False, "", "沒有這次改到哪些資料夾的資料，找不出這張的交件檔", "",
+                     "本機執行請加上 `--base-config-json`，或直接寫出資料夾；雲端請確認 `pr_dir` 寫成 `changes/*`", [(mine, "")])
+        return None
+    added = [n for n in as_list(folders.get("added")) if isinstance(n, str)]
+    old = [n for n in as_list(folders.get("old_touched")) if isinstance(n, str)]
+    links = [n for n in as_list(folders.get("links")) if isinstance(n, str)]
+    name, where = only_folder(base_data), [("%s/%s/" % (top, n), "") for n in added]
+    problem, fix = None, ""
+    if len(added) > 1:
+        problem = "這張放了 %d 個交件資料夾（%s），看不出要檢查哪一個" % (len(added), "、".join(show(n) for n in added[:8]))
+        fix = "一張改動只留一個資料夾，其他的刪掉；如果是兩件事，就分成兩張改動"
+    elif folders.get("shared_touched"):
+        where = [("%s/%s/" % (top, SHARED_FOLDER), "")]
+        problem = "交件檔放在大家共用的舊位置 `%s/%s/`，這個專案已經改成每張改動用自己的資料夾" % (top, SHARED_FOLDER)
+        fix = "把這張的交件檔搬到 `%s`，舊位置還原成原本的樣子或整個刪掉。%s" % (mine, naming)
+    elif not added:
+        where = [(mine, "")]
+        problem = "找不到這張改動自己的交件資料夾"
+        fix = "新增 `%s`。%s" % (mine, naming)
+    elif name is None:
+        problem, fix = "資料夾名稱 %s 不能用" % show(added[0]), "換一個名稱。" + naming
+    elif added[0] in as_list(folders.get("reused")):
+        problem, fix = "代號 `%s` 已經有別張改動用過（只差大小寫）" % name, "換一個沒用過的代號，資料夾名稱與每個檔的 `change_id` 都要改"
+    elif links:
+        where = [(n, "") for n in links]
+        problem, fix = "資料夾裡有連結檔，實際內容放在別的地方，之後可能被改掉", "改成一般檔案，把內容直接放在這個資料夾裡"
+    report.check("META", "META-14", problem is None, "找到這張改動自己的資料夾 `%s`" % name, problem, "", fix, where)
+    report.check("META", "META-15", not old, "沒有動到別張改動的紀錄",
+                 "你動到了別張已經合併的紀錄：%s。那是歷史紀錄，不能改、不能刪、不能搬走，也不能拿來當這張的交件檔"
+                 % "、".join("`%s/%s/`" % (top, n) for n in old[:8]), "",
+                 "把這些資料夾%s。這張的內容放在自己的新資料夾 `%s`" % (way_back(base_data), mine),
+                 [("%s/%s/" % (top, n), "") for n in old])
+    return name
 
 
 def check_change_id(report, meta, artifacts):
@@ -1032,9 +1091,9 @@ def load_error_history(report, repo_root, config):
         return {}
     fix = "在 `project-gate.json` 的 `error_history_path` 填 repo 內的檔案，格式為 {\"errors\": [{\"id\": \"…\", \"occurrence_count\": 1}]}"
 
-    def bad(reason, inside=True):
-        where = [(tidy(relative), "")] if inside else [(report.config_name, "error_history_path")]
-        report.check(gate, rule, False, "", "錯誤歷史檔 %s %s，無法累計過去的次數" % (show(relative), reason),
+    def bad(reason, inside=True, name=None):
+        where = [(name or tidy(relative), "")] if inside else [(report.config_name, "error_history_path")]
+        report.check(gate, rule, False, "", "錯誤歷史檔 %s %s，無法累計過去的次數" % (show(name or relative, 200), reason),
                      "error_history_path", fix, where)
         return {}
 
@@ -1043,15 +1102,29 @@ def load_error_history(report, repo_root, config):
         return bad("不在這個 repo 裡", inside=False)
     if not target.exists():
         return bad("不存在")
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except OSError:
-        return bad("讀不到，它可能是資料夾")
-    except (ValueError, RecursionError):
-        return bad("格式不對，不是有效的 JSON")
-    counts, problem = count_history(data)
-    if problem:
-        return bad("格式不對，" + problem)
+    files = [(target, None)]
+    if relative.endswith("/"):
+        # 一筆一檔：兩張改動各加各的檔，不會衝突；次數全部加總。
+        if not target.is_dir():
+            return bad("不是資料夾")
+        base = Path(repo_root).resolve()
+        files = [(p, p.relative_to(base).as_posix()) for p in sorted(target.rglob("*"))
+                 if p.name not in HISTORY_NOTES and (p.is_symlink() or not p.is_dir())]
+    counts = {}
+    for path, name in files:
+        if name and (path.is_symlink() or path.suffix != ".json"):
+            return bad("不是一般的 .json 檔", name=name)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except OSError:
+            return bad("讀不到，它可能是資料夾（要用資料夾一筆一檔，路徑結尾要加 `/`）", name=name)
+        except (ValueError, RecursionError):
+            return bad("格式不對，不是有效的 JSON", name=name)
+        found, problem = count_history(data)
+        if problem:
+            return bad("格式不對，" + problem, name=name)
+        for key, count in found.items():
+            counts[key] = counts.get(key, 0) + count
     report.check(gate, rule, True, "錯誤歷史檔可以讀取，共 %d 種錯誤" % len(counts), "", "error_history_path")
     return counts
 
@@ -1155,6 +1228,10 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
     if config_path is None and (repo_root / "project-gate.json").exists():
         config_path = repo_root / "project-gate.json"
     config_name = Path(os.path.relpath(str(config_path or repo_root / "project-gate.json"), str(repo_root))).as_posix()
+    # changes/* 代表每張改動用自己的資料夾，要先找出是哪一個；其他寫法照原本的固定位置。
+    top = path_name(pr_dir.parent, repo_root) if pr_dir.name == "*" else None
+    if top:
+        pr_dir = pr_dir.parent / (only_folder(base_data) or PLACEHOLDER)
     try:
         folder = pr_dir.resolve().relative_to(repo_root.resolve()).as_posix() + "/"
     except ValueError:
@@ -1173,7 +1250,14 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
     config = config or {}
     if as_dict(base_data).get("status") == "ok":
         check_links(report, config_name, config, [n for n in as_list(base_data.get("links")) if is_text(n)])
-    meta = load_json(report, "META", "META-01", pr_dir / "change-meta.json", "改動分級")
+    own = check_folder(report, base_data, top) if top else None
+    meta = None
+    if own or not top:
+        meta = load_json(report, "META", "META-01", pr_dir / "change-meta.json", "改動分級")
+    if own and meta is not None:
+        report.check("META", "META-16", meta.get("change_id") == own, "資料夾名稱和這張的代號相同",
+                     "資料夾叫 `%s`，裡面的代號卻是 %s；兩個要一樣，才不會拿別張的交件檔來用" % (own, show(meta.get("change_id"))),
+                     "change_id", "確認這是為這張改動填的內容，再把資料夾名稱與每個檔的 `change_id` 改成同一個新代號")
     actual_mode = decide_mode(report, meta, mode)
     strict, changes = None, []
     if changed_files is not None:
@@ -1209,6 +1293,10 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
             check_gate3(report, data["GATE3"])
         if data["GATE4"] is not None:
             check_gate4(report, data["GATE4"], repo_root, config, base_data, notes)
+    sheet = sheet_state(pr_dir, folder, changed_files, actual_mode)
+    folders = as_dict(as_dict(base_data).get("change_folders"))
+    if top and own is None and (not folders or folders.get("added") or folders.get("shared_touched")):
+        sheet["state"] = "unclear"  # 有交件檔，只是看不出是哪一份；原因由 META-14 說明
     failed = [c for c in report.checks if not c["passed"]]
     return {
         "result": "PASS" if report.passed else "FAIL",
@@ -1219,7 +1307,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         "known_limitations": [GREEN_NOTE, MODEL_LIMIT_NOTE],
         "notes": notes,
         "standard_changes": changes,
-        "sheet": dict(sheet_state(pr_dir, folder, changed_files, actual_mode),
+        "sheet": dict(sheet, top=top, no_folder=top is not None and own is None,
                       strict_files=None if strict is None else [n + label for n, label in strict],
                       way_back=way_back(base_data), project_templates=(repo_root / "changes/templates").is_dir()),
         "checks": report.checks,
@@ -1256,7 +1344,11 @@ def sheet_guide(sheet, checks):
                      % (name_files([(n, "") for n in strict]), sheet["way_back"], "（規則 META-05）" if "META-05" in rules else ""))
     elif strict is not None and "META-12" not in rules:
         lines.append("   - 這張目前沒有動到必須嚴審的檔，所以看上面的條件決定。")
-    lines.append("2. 照大小填好這些檔：")
+    if sheet["top"]:
+        lines.append("2. 新增這張自己的資料夾 `%s`，再照大小填好這些檔（`%s` 換成你取的代號，用英文、數字、`-`、`_`）："
+                     % (folder, PLACEHOLDER))
+    else:
+        lines.append("2. 照大小填好這些檔：")
     for mode, label in (("minor", "小改動填 2 個"), ("major", "大改動填 5 個")):
         lines.append("   - **%s**：" % label)
         lines += [item(mode, name) for name in SHEET_FILES[mode]]
@@ -1271,7 +1363,7 @@ def opening(result, bad):
     if result["result"] == "PASS":
         return ["%s，%d 項檢查全部通過。" % (size, result["total_checks"]), "", "> " + GREEN_NOTE]
     folder, stale, updated = sheet["folder"], sheet["stale"], sheet["updated"]
-    code = "（規則 %s）" % ("META-04" if "META-04" in codes else "META-01" if "META-01" in codes else "META-02")
+    code = "（規則 %s）" % ("META-14" if sheet["no_folder"] else "META-04" if "META-04" in codes else "META-01" if "META-01" in codes else "META-02")
     if sheet["state"] == "previous":
         text = ("`%s` 裡面的交件檔是之前那張改動留下來的，不能拿來檢查這張。上一張寫的東西不用修，直接用這張的內容蓋掉就好。" % folder)
         if updated:
@@ -1294,17 +1386,18 @@ def opening(result, bad):
 
 def about_this_change(check, sheet):
     """檢查表是舊的時候，舊內容裡的問題與這張無關，不列出來。"""
-    if sheet["state"] == "current":
+    if sheet["state"] in ("current", "unclear"):
         return True
     if sheet["state"] == "partial":
         # META-04 與還沒填的檔，開頭已經講了。
         return check["rule_id"] != "META-04" and not all(
             p["file"] in {sheet["folder"] + n for n in sheet["stale"]} for p in check["where"])
-    return check["rule_id"] in ("META-00", "META-12", "META-13", "G4-00H")
+    own = ("META-15", "META-16") if sheet["no_folder"] else ("META-14", "META-15", "META-16")
+    return check["rule_id"] in ("META-00", "META-12", "META-13", "G4-00H") + own
 
 
 def show_place(place):
-    cell = " 的 " + show(place["field"], 200) if place["field"] else "（整個檔案）"
+    cell = " 的 " + show(place["field"], 200) if place["field"] else "（整個資料夾）" if place["file"].endswith("/") else "（整個檔案）"
     return show(place["file"], 200) + cell
 
 
@@ -1321,7 +1414,7 @@ def to_markdown(result):
         ran = any(c["gate"] == gate for c in result["checks"])
         if items:
             lines += ["", "### %s：%d 項沒過" % (title, len(items))]
-        elif ran and sheet["state"] in ("current", "partial"):
+        elif ran and sheet["state"] in ("current", "partial", "unclear"):
             waiting = any(c["gate"] == gate for c in bad) or GATE_FILES.get(gate) in sheet["stale"]
             if waiting and gate == "META":  # 只剩「還沒填完」，開頭講過了
                 continue

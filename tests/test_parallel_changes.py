@@ -354,9 +354,11 @@ class HistoryFolderTests(OwnFolderCase):
         self.assertIn("changes/error-history/x.json", self.reason(result, "G4-00H"))
 
     def test_missing_folder_is_blocked(self):
-        self.put("project-gate.json", dict(self.config, error_history_path="changes/none/"))
         self.fill("a-1", "major")
-        self.assert_only(self.check(), "G4-00H")
+        for path in ("changes/none/", "changes/error-history", self.ENTRY + "/"):
+            with self.subTest(path=path):
+                self.put("project-gate.json", dict(self.config, error_history_path=path))
+                self.assert_only(self.check(), "G4-00H")
 
 
 class MovingInTests(TwoChangesCase):
@@ -365,14 +367,11 @@ class MovingInTests(TwoChangesCase):
     def test_switching_over(self):
         self.fill("current", "major", "last-one")
         self.commit("last")
-        self.git("branch", "-f", "main")
         self.start("feat/a")
         self.put(flow.WORKFLOW, flow.GATES + "    with:\n      pr_dir: changes/*\n")
-        self.put("project-gate.json", dict(flow.CONFIG, error_history_path="changes/error-history/"))
         (self.repo / "changes/error-history").mkdir()
         self.git("mv", "changes/error-history.json", "changes/error-history/before.json")
         self.pr_dir = "changes/*"
-        self.put("project-gate.json", flow.CONFIG)
         self.fill("switch-1", "major")
         self.put("project-gate.json", dict(flow.CONFIG, error_history_path="changes/error-history/"))
         self.assert_only(self.check())

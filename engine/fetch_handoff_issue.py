@@ -2,7 +2,9 @@
 """讀交接議題的頂樓主文，存成 JSON 給 verify_gates.py 檢查。只在雲端流程使用。
 
 用法：GH_TOKEN=... python3 engine/fetch_handoff_issue.py --meta <change-meta.json> --repo <owner/repo> --out <file>
+          [--base-config-json <file>]
 
+--meta 寫成 changes/*/change-meta.json 時，用 --base-config-json 找出這張改動自己的資料夾。
 只有大改動、而且 handoff_issue 格式正確時才會寫出檔案；其他情況由 verify_gates.py 自己擋下。
 """
 import argparse
@@ -12,7 +14,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_gates import parse_handoff_issue  # noqa: E402
+from verify_gates import only_folder, parse_handoff_issue  # noqa: E402
 
 
 def fetch(repo, parsed):
@@ -40,9 +42,17 @@ def main(argv=None):
     parser.add_argument("--meta", required=True)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--base-config-json", help="fetch_base_config.py 的結果")
     args = parser.parse_args(argv)
+    path = Path(args.meta)
     try:
-        meta = json.loads(Path(args.meta).read_text(encoding="utf-8"))
+        if path.parent.name == "*":
+            # 和 verify_gates.py 用同一個函式找，兩邊不會看不同的資料夾；找不到就由它擋下。
+            name = only_folder(json.loads(Path(args.base_config_json or "").read_text(encoding="utf-8")))
+            if name is None:
+                return 0
+            path = path.parent.parent / name / path.name
+        meta = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError):
         return 0
     if not isinstance(meta, dict) or meta.get("mode") != "major":

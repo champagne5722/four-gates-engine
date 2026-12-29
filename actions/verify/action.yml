@@ -5,7 +5,7 @@ inputs:
     description: 被檢查的 repo 路徑
     required: true
   pr_dir:
-    description: 交件資料夾（相對於 repo_root）
+    description: 交件資料夾（相對於 repo_root）；寫成 changes/* 代表每張改動用自己的資料夾
     required: true
   config_path:
     description: 專案設定檔（相對於 repo_root）
@@ -61,18 +61,20 @@ runs:
           extra+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
           python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
             --config="$CONFIG_PATH" --caller-workflow="$GITHUB_WORKFLOW_REF" \
-            --base-branch="$BASE_BRANCH" --default-branch="$DEFAULT_BRANCH" --out "$base_json"
+            --base-branch="$BASE_BRANCH" --default-branch="$DEFAULT_BRANCH" --pr-dir="$PR_DIR" --out "$base_json"
           if [ -n "$GH_TOKEN" ]; then
             issue_json="$RUNNER_TEMP/handoff-issue.json"
             rm -f "$issue_json"
             python3 -I "$ACTION_PATH/../../engine/fetch_handoff_issue.py" \
-              --meta "$REPO_ROOT/$PR_DIR/change-meta.json" --repo "$GITHUB_REPOSITORY" --out "$issue_json"
+              --meta "$REPO_ROOT/$PR_DIR/change-meta.json" --repo "$GITHUB_REPOSITORY" --out "$issue_json" \
+              --base-config-json "$base_json"
             if [ -f "$issue_json" ]; then extra+=("--handoff-issue-json=$issue_json"); fi
             if [ -n "$HEAD_BRANCH" ]; then extra+=("--head-branch=$HEAD_BRANCH"); fi
             if [ -n "$PR_NUMBER" ]; then extra+=("--pr-number=$PR_NUMBER"); fi
           fi
         elif [ "$GITHUB_EVENT_NAME" = "merge_group" ]; then
-          echo '{"status": "merge_group"}' > "$base_json"
+          python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
+            --config="$CONFIG_PATH" --pr-dir="$PR_DIR" --merge-queue --out "$base_json"
         else
           # 沒有目標分支就無法確認分級；不擋的話，把觸發條件改成 push 就能拿到綠燈。
           echo '{"status": "not_pull_request"}' > "$base_json"

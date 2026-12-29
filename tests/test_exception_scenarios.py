@@ -249,7 +249,9 @@ class S4MinorModeBypass(TempCase):
     def test_error_history_needs_major(self):
         self.init()
         fill_minor(self.repo)
-        self.assertEqual(failed(check(self.repo, MINOR_FILES + ["changes/error-history.json"])), {"META-05"})
+        path = json.loads((self.repo / "project-gate.json").read_text(encoding="utf-8"))["error_history_path"]
+        name = path + "x.json" if path.endswith("/") else path
+        self.assertEqual(failed(check(self.repo, MINOR_FILES + [name])), {"META-05"})
 
     def test_touching_ceo_risk_is_blocked(self):
         self.init()

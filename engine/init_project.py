@@ -40,6 +40,8 @@ jobs:
     uses: @REPO@/.github/workflows/four-gates-check.yml@@SHA@
     with:
       engine_ref: @SHA@
+      # 每張改動用自己的資料夾，同時開多張才不會互相衝突。
+      pr_dir: changes/*
 
   regression-tests:
     runs-on: ubuntu-latest
@@ -62,7 +64,7 @@ AGENTS_MD = """# @NAME@
 這個專案採用「@METHOD@」：@METHOD_TEXT@要換做法時，改 `project-gate.json` 的 `work_method` 與這一段，過關標準不變。
 
 1. 讀 `knowledge/domain-glossary.md` 與 `knowledge/business-rules.md`。規則以後者為準，要改規則先改它。
-2. 判斷大小，把 `changes/templates/` 需要的檔案複製到 `changes/current/`，並刪掉上一次留下的 JSON。
+2. 判斷大小，替這張改動取一個新代號（英文、數字、`-`、`_`），新增同名的資料夾 `changes/<代號>/`，再把 `changes/templates/` 需要的檔案複製進去。別張的資料夾是歷史紀錄，不能改、不能刪、不能搬。
    - **小改動（minor）**：只改文字或樣式。填 `change-meta.json`、`short-card.json`。
    - **大改動（major）**：其他全部，包括動到 `project-gate.json` 的 `major_only_paths`。設定檔、必引知識檔、錯誤歷史檔與四關流程檔不論有沒有列進去，都算大改動。清單以目標分支的版本為準，在同一個 PR 刪掉不算數。填 `change-meta.json` 與四個 `gate*.json`。
 3. 實作，執行 `python3 -m unittest discover -s tests`。
@@ -73,7 +75,7 @@ AGENTS_MD = """# @NAME@
 沒做的事不可以填成做過。`true`、`PASS`、CEO 原話、盲審原文，都要真的發生才填。
 
 - 大改動要填 `handoff_issue`，寫法見「換棒與交接」。
-- 每個 PR 取一個新的 `change_id`，每份交件都填同一個值，而且都要在這個 PR 更新過。
+- 每個 PR 取一個新的 `change_id`，要和資料夾同名，每份交件都填同一個值。一個 PR 只能有一個交件資料夾。
 - 主要指標要有數字與單位，並列出不能因此變差的數字。
 - 沒問過的假設不可當成已決定；碰到新流程、商業價值或不可逆的改動，先取得 CEO 核准。
 - 兩份知識檔都要引用並記下指紋（SHA-256）。知識檔一改，就要重新確認目標與方向，再更新指紋。
@@ -95,9 +97,9 @@ AGENTS_MD = """# @NAME@
 
 ## 犯過的錯
 
-`changes/error-history.json` 記錄過去的錯誤與次數。同一個錯誤累計 2 次，或一次就造成高損失，必須補一個真的會擋下它的測試。
+`changes/error-history/` 記錄過去的錯誤與次數，一筆一檔，檔名建議用「改動代號-錯誤代號.json」，內容是 `{"errors": [{"id": "錯誤代號", "occurrence_count": 1}]}`。同一個錯誤再犯就再加一個檔，次數會自動加總。累計 2 次，或一次就造成高損失，必須補一個真的會擋下它的測試。
 
-這次的錯誤先填在 `gate4-error-shift-left.json`；PR 合併後，再把次數加進歷史檔。同一個 PR 兩邊都寫會重複計算。改歷史檔要走大改動。
+這次的錯誤先填在 `gate4-error-shift-left.json`；PR 合併後，再把它加進歷史資料夾。同一個 PR 兩邊都寫會重複計算。改歷史要走大改動。
 
 ## 換棒與交接（30 萬內文規則）
 
@@ -147,10 +149,10 @@ CLAUDE_MD = """@AGENTS.md
 
 ## 推送前自己核對
 
-1. `changes/current/` 每份 JSON 的 `change_id` 相同，而且都在這次提交裡。
+1. `changes/<代號>/` 每份 JSON 的 `change_id` 都和資料夾同名，而且都在這次提交裡。
 2. 固定選項只用 `AGENTS.md` 表格列出的值。
 3. 知識檔指紋重新計算過，兩處一致。
-4. 查過 `changes/error-history.json`：同一個錯誤再犯，就先補測試。
+4. 查過 `changes/error-history/`：同一個錯誤再犯，就先補測試。
 5. 大改動已填 `handoff_issue`，議題頂樓的 7 欄接力卡是最新狀態。
 6. 專案做法以 `project-gate.json` 的 `work_method` 為準；正式報告與圖表照 `AGENTS.md` 的標準。
 
@@ -175,6 +177,17 @@ RULES_MD = """# 業務規則
 | --- | --- | --- | --- |
 """
 
+HISTORY_MD = """# 錯誤歷史
+
+一筆一檔，兩張改動各加各的檔就不會衝突。檔名建議用「改動代號-錯誤代號.json」：
+
+```json
+{"errors": [{"id": "錯誤代號", "occurrence_count": 1}]}
+```
+
+同一個錯誤再犯，就再加一個檔；檢查時會把次數加總。這裡只能放 `.json` 檔與這份說明。
+"""
+
 SMOKE_TEST = '''"""起始測試：確認把關設定完整。加入功能後，請在 tests/ 補上功能自己的測試。"""
 import json
 import unittest
@@ -187,7 +200,7 @@ class SmokeTests(unittest.TestCase):
     def test_gate_settings_point_to_real_files(self):
         config = json.loads((ROOT / "project-gate.json").read_text(encoding="utf-8"))
         for name in config["must_cite"] + [config["error_history_path"]]:
-            self.assertTrue((ROOT / name).is_file(), name)
+            self.assertTrue((ROOT / name).exists(), name)
 
 
 if __name__ == "__main__":
@@ -208,8 +221,8 @@ def build_files(name, engine_repo, engine_sha, method):
             "knowledge_dir": "knowledge",
             "must_cite": ["knowledge/domain-glossary.md", "knowledge/business-rules.md"],
             "major_only_paths": ["knowledge/", "src/", ".github/", "project-gate.json",
-                                 "changes/error-history.json"],
-            "error_history_path": "changes/error-history.json",
+                                 "changes/error-history/"],
+            "error_history_path": "changes/error-history/",
             "work_method": method,
         }),
         ".github/workflows/gates.yml": GATES_YML.replace("@REPO@", engine_repo).replace("@SHA@", engine_sha),
@@ -218,7 +231,7 @@ def build_files(name, engine_repo, engine_sha, method):
         "CLAUDE.md": CLAUDE_MD,
         "knowledge/domain-glossary.md": GLOSSARY_MD,
         "knowledge/business-rules.md": RULES_MD,
-        "changes/error-history.json": to_json({"errors": []}),
+        "changes/error-history/README.md": HISTORY_MD,
         "tests/test_smoke.py": SMOKE_TEST,
     }
     for template in sorted(TEMPLATES.glob("*.json")):
