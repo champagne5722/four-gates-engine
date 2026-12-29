@@ -20,6 +20,7 @@ import test_exception_scenarios as scenarios
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "engine"))
 
+import fetch_base_config  # noqa: E402
 import init_project  # noqa: E402
 import verify_gates as vg  # noqa: E402
 
@@ -354,19 +355,6 @@ class FirstWiringTests(FlowCase):
         self.assertIn("src/loan.py", self.reason(result, "META-05"))
 
 
-class LinkedFolderTests(FlowCase):
-    """設定檔放在連結資料夾裡：目標分支讀不到，但不可以當成第一次接線。"""
-    def prepare(self):
-        self.put("real/gate.json", CONFIG)
-        (self.repo / "conf").symlink_to("real")
-
-    def test_not_mistaken_for_first_wiring(self):
-        self.branch()
-        self.put("real/gate.json", dict(CONFIG, major_only_paths=[]))
-        self.put("src/loan.py", "days = 99\n")
-        self.assertIn("META-12", scenarios.failed(self.minor(config_path="conf/gate.json")))
-
-
 class BrokenTargetTests(FlowCase):
     def prepare(self):
         self.put("project-gate.json", self.broken)
@@ -382,23 +370,173 @@ class BrokenTargetTests(FlowCase):
             self.assertIn("目標分支", self.reason(result, "META-12"))
 
 
-class WrongTypeTargetTests(BrokenTargetTests):
-    broken = json.dumps(dict(CONFIG, major_only_paths="src/"))
+HISTORY = {"errors": [{"id": "E-1", "occurrence_count": 1}]}
+SETTINGS = dict(CONFIG, error_history_path="logs/history.json")
+STATES = ("不存在", "是連結", "在連結資料夾裡", "是資料夾", "不是 JSON", "內容是 null", "內容是清單", "欄位型別錯", "正常")
+FORMAT = ("不是 JSON", "內容是 null", "內容是清單", "欄位型別錯")
 
 
-class NotObjectTargetTests(BrokenTargetTests):
-    broken = "[]"
+def row(missing, link, folder, wrong, good, linked_folder=None):
+    """一列的預期：每格是（沒過的規則, 報告要出現的字）。"""
+    cells = {"不存在": missing, "是連結": link, "在連結資料夾裡": linked_folder or link, "是資料夾": folder, "正常": good}
+    cells.update((state, wrong) for state in FORMAT)
+    return cells
 
 
-class LinkTargetTests(BrokenTargetTests):
-    """git 裡連結檔的內容就是目標檔名；檔名取成 {} 時，不可以被讀成一份空設定。"""
+# README「讀不到標準時怎麼辦」那張表的逐格版本。
+TABLE = {
+    "目標分支的設定檔": row(
+        missing=((), "第一次接線"), link=(("META-12", "META-13"), "讀不到"), folder=(("META-12",), "讀不到"),
+        wrong=(("META-12",), "格式不對"), good=((), "以目標分支的版本為準")),
+    "目標分支的舊設定檔": row(
+        missing=((), "第一次接線"), link=(("META-12",), "讀不到"), folder=(("META-12",), "讀不到"),
+        wrong=(("META-12",), "格式不對"), good=((), "換了位置")),
+    "這張改動的設定檔": row(
+        missing=(("META-00",), "找不到檔案"), link=(("META-13",), "符號連結"), folder=(("META-00",), "讀不到"),
+        wrong=(("META-00",), "格式不對"), good=((), "以目標分支的版本為準")),
+    "目標分支的錯誤歷史檔": row(
+        missing=((), "通過"), link=(("G4-00H", "META-13"), "讀不到"), folder=(("G4-00H",), "讀不到"),
+        wrong=(("G4-00H",), "格式不對"), good=((), "通過")),
+    "這張改動的錯誤歷史檔": row(
+        missing=(("G4-00H",), "不存在"), link=(("META-13",), "符號連結"), folder=(("G4-00H",), "讀不到"),
+        wrong=(("G4-00H",), "格式不對"), good=((), "通過")),
+}
+
+
+class TableTests(FlowCase):
+    """不存在／讀不到／格式錯的每一種組合。其餘條件都是合格的大改動，只有這一格不同。"""
+    config = None
+
+    def place(self, path, state, good):
+        """把某個檔案擺成指定的狀態，先清掉原本的。"""
+        target = self.repo / path
+        for old in ([target.parent] if target.parent != self.repo else [target]):
+            if old.is_symlink() or old.is_file():
+                old.unlink()
+            elif old.exists():
+                shutil.rmtree(str(old))
+        wrong = {"errors": {}} if "errors" in good else dict(good, major_only_paths="src/")
+        content = {"不是 JSON": "{壞掉", "內容是 null": "null", "內容是清單": "[]", "欄位型別錯": wrong}
+        if state == "是連結":
+            # git 裡連結檔的內容就是目標檔名；檔名取成 {} 時，不可以被讀成一份空設定。
+            self.put((target.parent / "{}").relative_to(self.repo), good)
+            target.symlink_to("{}")
+        elif state == "在連結資料夾裡":
+            self.put("real-%s/%s" % (target.parent.name, target.name), good)
+            target.parent.symlink_to("real-" + target.parent.name)
+        elif state == "是資料夾":
+            self.put(path + "/x.json", good)
+        elif state != "不存在":
+            self.put(path, content.get(state, good))
+
+    def run_cell(self, subject, state):
+        rules, phrase = TABLE[subject][state]
+        settings, history = ("conf/gate.json", SETTINGS), ("logs/history.json", HISTORY)
+        self.place(*settings[:1], "正常", SETTINGS)
+        self.place(*history[:1], "正常", HISTORY)
+        if subject == "目標分支的設定檔":
+            self.place(settings[0], state, SETTINGS)
+        elif subject == "目標分支的舊設定檔":
+            self.place(settings[0], "不存在", SETTINGS)
+            self.place("project-gate.json", state, SETTINGS)
+        elif subject == "目標分支的錯誤歷史檔":
+            self.place(history[0], state, HISTORY)
+        self.commit("target")
+        self.branch()
+        self.place("project-gate.json", "正常", SETTINGS)
+        scenarios.fill_major(self.repo)
+        self.place("project-gate.json", "不存在", SETTINGS)
+        self.place(settings[0], state if subject == "這張改動的設定檔" else "正常", SETTINGS)
+        self.place(history[0], state if subject == "這張改動的錯誤歷史檔" else "正常", HISTORY)
+        self.assert_only(self.check(config_path=settings[0]), *rules)
+        self.assertIn(phrase, self.report)
+
+
+for _subject in TABLE:
+    for _state in STATES:
+        if (_subject, _state) != ("目標分支的舊設定檔", "在連結資料夾裡"):  # 舊位置在最上層，沒有上層資料夾
+            setattr(TableTests, "test_%s_%s" % (_subject, _state.replace(" ", "")),
+                    lambda self, a=_subject, b=_state: self.run_cell(a, b))
+
+
+class ListedPathTests(FlowCase):
+    """清單裡的路徑是連結、經過連結，或在子模組裡。"""
     def prepare(self):
-        self.put("{}", CONFIG)
-        (self.repo / "project-gate.json").unlink()
-        (self.repo / "project-gate.json").symlink_to("{}")
+        self.put("real/secret.py", "x = 1\n")
 
-    def patch(self, **changes):
+    def listed(self, *paths):
+        self.patch(major_only_paths=list(paths))
+
+    def test_link_in_both_versions(self):
+        for path in ("alias/", "alias", "alias/secret.py", "./alias/"):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "-B", "main")
+                if not (self.repo / "alias").is_symlink():
+                    (self.repo / "alias").symlink_to("real")
+                self.listed(path)
+                self.commit("link")
+                self.git("checkout", "-q", "-B", "feat/a")
+                self.put("real/secret.py", "x = '%s'\n" % path)
+                result = self.minor()
+                self.assert_only(result, "META-13")
+                self.assertIn("實際路徑", self.report)
+
+    def test_link_only_in_this_version(self):
+        self.listed("alias/")
+        self.commit("list")
+        self.branch()
+        (self.repo / "alias").symlink_to("real")
+        self.assert_only(self.major(), "META-13")
+
+    def test_link_only_in_target_version(self):
+        self.listed("alias/secret.py")
+        (self.repo / "alias").symlink_to("real")
+        self.commit("link")
+        self.branch()
+        (self.repo / "alias").unlink()
+        self.put("alias/secret.py", "x = 2\n")
+        self.assert_only(self.minor(), "META-05", "META-13")
+
+    def test_listing_the_real_path_is_the_way_out(self):
+        (self.repo / "alias").symlink_to("real")
+        self.listed("alias/")
+        self.commit("link")
+        self.branch()
+        self.listed("real/")
+        self.assert_only(self.minor(), "META-05")
+        self.assert_only(self.major())
+
+    def test_unlisted_link_or_unknown_path_is_fine(self):
+        (self.repo / "alias").symlink_to("real")
+        self.listed("real/", "alias-old/", "not-yet/")
+        self.commit("link")
+        self.branch()
         self.put("README.md", "改字")
+        self.assert_only(self.minor())
+
+    def test_listed_path_inside_submodule(self):
+        def pin(commit):
+            self.git("update-index", "--add", "--cacheinfo", "160000,%s,vendor" % commit)
+
+        first = self.git("rev-parse", "HEAD")
+        (self.repo / "vendor").mkdir()
+        for path, blocked in (("vendor/secret.py", True), ("vendor/", True), ("vendor", True), ("vendor-other/a.py", False)):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "-B", "main")
+                self.listed(path)
+                self.git("add", "-A", ":!vendor")
+                pin(first)
+                self.git("commit", "-q", "-m", "submodule")
+                second = self.git("rev-parse", "HEAD")
+                self.git("checkout", "-q", "-B", "feat/a")
+                scenarios.fill_minor(self.repo, "c-1")
+                self.put("changes/current/change-meta.json", {"change_id": "c-1", "mode": "minor", "title": path})
+                self.put("changes/current/short-card.json", dict(base.CARD, note=path))
+                pin(second)
+                result = self.check()
+                self.assert_only(result, *(["META-05"] if blocked else []))
+                if blocked:
+                    self.assertIn("vendor", self.reason(result, "META-05"))
 
 
 class EngineInputTests(base.GateCase):
@@ -414,7 +552,9 @@ class EngineInputTests(base.GateCase):
 
     def test_unreadable_base_data_is_blocked(self):
         (self.repo / "project-gate.json").write_text("{}", encoding="utf-8")
-        for data in ({}, [], "x", {"status": "ok"}, {"status": "ok", "config": []}, {"status": "error"}, {"status": []}):
+        for data in ({}, [], "x", {"status": "ok"}, {"status": "ok", "target": None}, {"status": "ok", "target": {}},
+                     {"status": "ok", "target": {"state": "missing"}}, {"status": "ok", "target": {"state": "ok"}},
+                     {"status": "error"}, {"status": []}):
             with self.subTest(data=data):
                 self.assert_blocked(self.minor(changed_files=self.CARDS, base_data=data), "META-12")
 
@@ -424,6 +564,11 @@ class EngineInputTests(base.GateCase):
         code = vg.main(["--repo-root", str(self.repo), "--pr-dir", str(self.pr), "--json-out", str(out),
                         "--base-config-json", str(self.repo / "none.json")])
         self.assertEqual((code, self.failed(json.loads(out.read_text(encoding="utf-8")))), (1, {"META-12"}))
+
+    def test_target_commit_that_cannot_be_read_is_blocked(self):
+        data = fetch_base_config.collect(self.repo, "HEAD^9", "project-gate.json")
+        self.assertEqual(data["status"], "error")
+        self.assert_blocked(self.minor(changed_files=self.CARDS, base_data=data), "META-12")
 
     def test_quoted_names_in_changed_files(self):
         self.assertEqual(vg.parse_changed_files('a.py\n"src/\\tb\\"\\\\.py"\r\n\n"\\350\\246\\217.md"\nx\u2028y\n'),
