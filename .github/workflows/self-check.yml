@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # PR 事件改看分支本身，不看 GitHub 暫時產生的合併版本；完整紀錄才能檢查每個 commit。
           ref: ${{ github.event.pull_request.head.sha || github.sha }}

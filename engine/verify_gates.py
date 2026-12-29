@@ -6,8 +6,10 @@
       [--config project-gate.json] [--mode auto|minor|major]
       [--changed-files <file>] [--json-out <file>] [--md-out <file>]
       [--handoff-issue-json <file>] [--head-branch <name>] [--pr-number <num>]
+      [--base-config-json <file>]
 
-本檔不連網；議題內容由雲端流程先讀好，用 --handoff-issue-json 傳進來。
+本檔不連網；議題內容與目標分支的檢查標準由雲端流程先讀好，用
+--handoff-issue-json、--base-config-json 傳進來。
 
 結束碼：0 = 通過，1 = 未通過。
 """
@@ -15,6 +17,8 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
+import posixpath
 import re
 import sys
 import time
@@ -40,6 +44,11 @@ GATE_FILES = {
 MODEL_LIMIT_NOTE = (
     "已知限制：自動檢查只能核對檔案裡「宣告」的模型名稱，"
     "無法證明實際上是哪個模型執行審查。"
+)
+
+GREEN_NOTE = (
+    "綠燈代表欄位齊全、格式與分級正確；不代表審查與核准是真的。"
+    "審查有沒有真的做、核准是不是本人給的，由人負責確認。"
 )
 
 VAGUE_PHRASES = ("優化體驗", "提升效率", "改善流程", "變更好", "提升品質")
@@ -209,6 +218,38 @@ def resolve_inside(root, relative):
     return target
 
 
+def tidy(path):
+    """整理清單裡的路徑寫法（./a、a//b），保留結尾的 /。"""
+    return posixpath.normpath(path) + ("/" if path.endswith("/") else "")
+
+
+def covers(listed, name):
+    """name 就是列管的路徑、在它裡面，或是它的上層。
+
+    git 列出上層名稱時，那一層一定不是一般資料夾，而是子模組或連結；它一動，裡面的列管路徑也跟著變。
+    """
+    return name == listed.rstrip("/") or listed.startswith(name + "/") or (listed.endswith("/") and name.startswith(listed))
+
+
+def parse_changed_files(text):
+    """解析 git 列出的改動檔案。
+
+    只用換行字元分行：檔名可以含有其他會被當成換行的字元，拿來冒充另一個檔案。
+    含有引號或控制字元的檔名，git 會加引號並轉義，要還原才對得到路徑。
+    """
+    escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+    def restore(line):
+        if len(line) < 2 or not (line.startswith('"') and line.endswith('"')):
+            return line
+        raw = re.sub(rb'\\([0-7]{3}|[abtnvfr"\\])',
+                     lambda m: bytes([int(m.group(1), 8) & 255 if len(m.group(1)) == 3 else escapes[m.group(1).decode()]]),
+                     line[1:-1].encode("utf-8"))
+        return raw.decode("utf-8", "replace")
+
+    return list(dict.fromkeys(restore(line.rstrip("\r")) for line in text.split("\n") if line.strip()))
+
+
 def sha256_of(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -277,12 +318,16 @@ def load_json(report, gate, rule_id, path, label):
         report.check(gate, rule_id, False, "", "找不到檔案 `%s`（%s）" % (path.name, label),
                      path.name, "依範本新增 `%s`" % path.name)
         return None
-    except (ValueError, OSError) as error:
-        report.check(gate, rule_id, False, "", "`%s` 不是有效的 JSON：%s" % (path.name, error),
+    except OSError:
+        report.check(gate, rule_id, False, "", "讀不到 `%s`（%s），它可能是資料夾" % (path.name, label),
+                     path.name, "依範本改成一般檔案")
+        return None
+    except (ValueError, RecursionError) as error:
+        report.check(gate, rule_id, False, "", "`%s` 格式不對，不是有效的 JSON：%s" % (path.name, error),
                      path.name, "修正 JSON 格式（常見原因：多或少逗號、引號沒關）")
         return None
     ok = report.check(gate, rule_id, isinstance(data, dict), "`%s` 可以讀取" % path.name,
-                      "`%s` 最外層必須是物件 { }" % path.name, path.name, "依範本修正最外層結構")
+                      "`%s` 格式不對，最外層必須是物件 { }" % path.name, path.name, "依範本修正最外層結構")
     return data if ok else None
 
 
@@ -417,7 +462,120 @@ def check_markers(report, gate, rule_id, artifacts):
                  "先查證，再把標記換成查到的事實與來源")
 
 
-def check_changed_files(report, changed, pr_dir, repo_root, mode, config):
+# ---------- 檢查標準：以目標分支為準 ----------
+
+def settings_problem(config):
+    """設定的型別不對時，以前會被默默當成沒設定；現在要說出來。"""
+    for key in ("major_only_paths", "must_cite"):
+        value = config.get(key)
+        if value is not None and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
+            return "`%s` 必須是文字清單" % key
+    for key in ("knowledge_dir", "error_history_path"):
+        if not isinstance(config.get(key), (str, type(None))):
+            return "`%s` 必須是文字" % key
+    return None
+
+
+def target_problem(item):
+    """目標分支上的檔案只有「不存在」可以接受；讀不到或格式不對都要擋。回傳問題，沒問題是 None。"""
+    return {
+        "missing": None,
+        "ok": None,
+        "unreadable": "讀不到，它是連結、在連結資料夾裡，或不是一般檔案",
+        "bad_format": "格式不對，不是有效的 JSON",
+    }.get(str(as_dict(item).get("state")), "讀不到，沒有取得資料")
+
+
+def read_target_settings(item):
+    """回傳 (設定, 問題)；檔案不存在時兩者都是 None。"""
+    problem = target_problem(item)
+    if problem or item["state"] == "missing":
+        return None, problem
+    if not isinstance(item.get("data"), dict):
+        return None, "格式不對，最外層必須是物件 { }"
+    wrong = settings_problem(item["data"])
+    return (None, "格式不對，" + wrong) if wrong else (item["data"], None)
+
+
+def check_base(report, base_data, config_name, notes):
+    """確認目標分支的檢查標準讀得到，回傳目標分支的設定；讀不到就擋下，不當成沒有清單。"""
+    if base_data is None:
+        notes.append("這次沒有和目標分支比對（本機執行）；分級是否正確，以合併請求上的檢查為準。")
+        return {}
+    data, config, name = as_dict(base_data), None, config_name
+    fix = ("被檢查的改動不能自己修復比對基準：請有權限的人先把目標分支的設定檔修成格式正確的一般檔案，再重跑檢查；"
+           "若只是讀取失敗，重跑即可")
+    if data.get("status") == "merge_group":
+        notes.append("這次在合併佇列執行，沒有重新比對分級；分級以合併請求上的檢查為準。")
+        return {}
+    if data.get("status") == "not_pull_request":
+        problem = "這次不是由合併請求觸發，沒有目標分支可以比對，無法確認分級是否正確"
+        fix = "把流程檔的觸發條件改回 `on: pull_request`"
+    elif data.get("status") != "ok":
+        problem = "讀不到目標分支：%s" % (data["reason"] if is_text(data.get("reason")) else "沒有取得資料")
+    else:
+        config, problem = read_target_settings(data.get("target"))
+        if config is None and not problem:
+            name = "project-gate.json"
+            config, problem = read_target_settings(data.get("previous"))
+        if problem:
+            problem = "目標分支的設定檔 %s %s" % (show(name), problem)
+    report.check("META", "META-12", problem is None, "已取得目標分支的檢查標準", problem, "目標分支的專案設定", fix)
+    if problem:
+        return {}
+    if config is None:
+        notes.append("目標分支還沒有 %s（第一次接線），這次照這張改動自己的版本檢查。" % show(config_name))
+    elif name != config_name:
+        notes.append("目標分支沒有 %s，但有 %s，視為設定檔換了位置；原本的清單仍然算數。" % (show(config_name), show(name)))
+    else:
+        notes.append("必走大改動的清單以目標分支的版本為準；這張改動新增的路徑也算，刪掉的不算。")
+    branch, default = data.get("base_branch"), data.get("default_branch")
+    if is_text(branch) and is_text(default) and branch != default:
+        notes.append("這次比對的目標分支是 %s，不是預設分支 %s；綠燈只對合併到 %s 有效，換目標分支要重跑檢查。"
+                     % (show(branch), show(default), show(branch)))
+    return config or {}
+
+
+def standard_paths(config_name, config):
+    """決定檢查標準的檔案：{路徑: 說明}。這些檔案不用列進清單，改到就要走大改動。"""
+    paths = {tidy(p): "必引檔" for p in as_list(config.get("must_cite")) if is_text(p)}
+    if is_text(config.get("error_history_path")):
+        paths[tidy(config["error_history_path"])] = "錯誤歷史檔"
+    paths[config_name] = "專案設定檔"
+    return paths
+
+
+def listed_paths(config):
+    return {tidy(p) for p in as_list(config.get("major_only_paths")) if is_text(p)}
+
+
+def check_links(report, config_name, config, links):
+    """列管的路徑不能是連結或經過連結：git 只會列出實際檔案，改了也對不到清單。
+
+    只看這張改動的設定就夠：從設定拿掉路徑，等於改了設定檔，本來就要走大改動。
+    """
+    paths = listed_paths(config) | set(standard_paths(config_name, config))
+    hits = [p for p in sorted(paths) if any((p.rstrip("/") + "/").startswith(link + "/") for link in links)]
+    report.check("META", "META-13", not hits, "列管的路徑都是實際路徑",
+                 "這些列管的路徑是符號連結，或經過符號連結，改到實際檔案時會對不到：%s" % "、".join(show(p) for p in hits[:8]),
+                 "專案設定的路徑", "在設定裡改列實際路徑（連結指到的地方）")
+
+
+def describe_standard_change(config, base_config, touched):
+    """用白話列出檢查標準改了什麼，給負責核准的人看。"""
+    parts = ["改了" + "、".join("%s（%s）" % (show(n), label) for n, label in touched)]
+    for key, label in (("major_only_paths", "必走大改動的路徑"), ("must_cite", "必引檔")):
+        gone = [v for v in as_list(base_config.get(key)) if v not in as_list(config.get(key))]
+        if gone:
+            parts.append("%s拿掉 %s" % (label, "、".join(show(v) for v in gone)))
+    for key, label in (("knowledge_dir", "知識資料夾"), ("error_history_path", "錯誤歷史檔")):
+        if base_config and base_config.get(key) != config.get(key):
+            parts.append("%s的設定從 %s 改成 %s" % (label, show(base_config.get(key) or "沒有設定"),
+                                              show(config.get(key) or "沒有設定")))
+    return "這次改動了檢查標準，請負責核准的人特別確認：%s。" % "；".join(parts)
+
+
+def check_changed_files(report, changed, pr_dir, repo_root, mode, listed, touched):
     """用 PR 實際改動的檔案，擋下沿用舊交件與把大改動報成小改動。"""
     try:
         folder = pr_dir.resolve().relative_to(repo_root.resolve()).as_posix() + "/"
@@ -429,10 +587,12 @@ def check_changed_files(report, changed, pr_dir, repo_root, mode, config):
                  "這些交件檔在這個 PR 沒有更新，等於沿用上一次的內容：%s" % "、".join("`%s`" % n for n in stale),
                  "、".join(stale), "依這次改動重填這些檔案")
     if mode == "minor":
-        major_only = [p for p in as_list(config.get("major_only_paths")) if is_text(p)]
-        hits = [n for n in changed if any(n == p or (p.endswith("/") and n.startswith(p)) for p in major_only)]
+        standard = {n for n, _ in touched}
+        hits = [(n, "（%s）" % label) for n, label in touched]
+        hits += [(n, "") for n in changed if n not in standard and any(covers(p, n) for p in listed)]
+        more = " 等 %d 個" % len(hits) if len(hits) > 8 else ""
         report.check("META", "META-05", not hits, "沒有動到必須走大改動的檔案",
-                     "動到必須走大改動流程的檔案：%s" % "、".join(show(h) for h in hits[:5]),
+                     "動到必須走大改動流程的檔案：%s%s" % ("、".join(show(n) + label for n, label in hits[:8]), more),
                      "mode", "把 `mode` 改成 major，並補齊四關檔案")
 
 
@@ -789,30 +949,63 @@ def load_error_history(report, repo_root, config):
     target = resolve_inside(repo_root, relative)
     if target is None:
         return bad("不在這個 repo 裡")
-    if not target.is_file():
+    if not target.exists():
         return bad("不存在")
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        return bad("不是有效的 JSON")
+    except OSError:
+        return bad("讀不到，它可能是資料夾")
+    except (ValueError, RecursionError):
+        return bad("格式不對，不是有效的 JSON")
+    counts, problem = count_history(data)
+    if problem:
+        return bad("格式不對，" + problem)
+    report.check(gate, rule, True, "錯誤歷史檔可以讀取，共 %d 種錯誤" % len(counts), "", "error_history_path")
+    return counts
+
+
+def count_history(data):
+    """回傳 ({錯誤代號: 累計次數}, 問題)；格式正確時問題是 None。"""
     errors = as_dict(data).get("errors")
     if not isinstance(errors, list):
-        return bad("缺少 `errors` 清單")
+        return {}, "缺少 `errors` 清單"
     counts = {}
     for index, item in enumerate(errors):
         item = as_dict(item)
         count = item.get("occurrence_count")
         if not is_text(item.get("id")) or not is_int(count) or count < 1:
-            return bad("第 %d 筆缺少 `id`，或 `occurrence_count` 不是 1 以上的整數" % (index + 1))
+            return {}, "第 %d 筆缺少 `id`，或 `occurrence_count` 不是 1 以上的整數" % (index + 1)
         key = error_key(item["id"])
         counts[key] = counts.get(key, 0) + count
-    report.check(gate, rule, True, "錯誤歷史檔可以讀取，共 %d 種錯誤" % len(counts), "", "error_history_path")
-    return counts
+    return counts, None
 
 
-def check_gate4(report, data, repo_root, config):
+def keep_base_counts(report, history, base_data, notes):
+    """同一張改動不能把過去的次數改少：每種錯誤取兩個版本中較大的次數。"""
+    merged, lowered = dict(history), set()
+    for item in as_list(as_dict(base_data).get("error_histories")):
+        item = as_dict(item)
+        problem, counts = target_problem(item), {}
+        if item.get("state") == "ok":
+            counts, wrong = count_history(item.get("data"))
+            problem = "格式不對，" + wrong if wrong else None
+        if problem:
+            report.check("GATE4", "G4-00H", False, "", "目標分支的錯誤歷史檔 %s %s，無法確認過去的次數"
+                         % (show(item.get("path") or ""), problem), "error_history_path",
+                         "請有權限的人先把目標分支的錯誤歷史檔修成格式正確的一般檔案，再重跑檢查")
+        for key, count in counts.items():
+            if history.get(key, 0) < count:
+                lowered.add(key)
+                merged[key] = max(merged.get(key, 0), count)
+    if lowered:
+        notes.append("這張改動把 %s 的歷史次數改少或拿掉了；這次仍照目標分支的次數計算。"
+                     % "、".join(show(k) for k in sorted(lowered)[:8]))
+    return merged
+
+
+def check_gate4(report, data, repo_root, config, base_data, notes):
     gate = "GATE4"
-    history = load_error_history(report, repo_root, config)
+    history = keep_base_counts(report, load_error_history(report, repo_root, config), base_data, notes)
     errors = data.get("errors")
     clean = data.get("no_errors_confirmed") is True
     ok = isinstance(errors, list) and clean == (len(errors) == 0)
@@ -862,18 +1055,35 @@ def check_gate4(report, data, repo_root, config):
 # ---------- 主流程與輸出 ----------
 
 def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
-        handoff_issue_data=None, head_branch=None, pr_number=None):
+        handoff_issue_data=None, head_branch=None, pr_number=None, base_data=None):
     started = time.time()
     repo_root, pr_dir = Path(repo_root), Path(pr_dir)
-    report, config = Report(), {}
+    report, config, notes = Report(), None, []
     if config_path is None and (repo_root / "project-gate.json").exists():
         config_path = repo_root / "project-gate.json"
     if config_path is not None:
-        config = load_json(report, "META", "META-00", Path(config_path), "專案設定") or {}
+        config = load_json(report, "META", "META-00", Path(config_path), "專案設定")
+        problem = settings_problem(config or {})
+        if problem:
+            report.check("META", "META-00", False, "", "專案設定的格式不對：" + problem, Path(config_path).name, "依說明文件修正設定的格式")
+    config_name = Path(os.path.relpath(str(config_path or repo_root / "project-gate.json"), str(repo_root))).as_posix()
+    base_config = check_base(report, base_data, config_name, notes)
+    config = config or {}
+    if as_dict(base_data).get("status") == "ok":
+        check_links(report, config_name, config, [n for n in as_list(base_data.get("links")) if is_text(n)])
     meta = load_json(report, "META", "META-01", pr_dir / "change-meta.json", "改動分級")
     actual_mode = decide_mode(report, meta, mode)
     if actual_mode and changed_files is not None:
-        check_changed_files(report, changed_files, pr_dir, repo_root, actual_mode, config)
+        # 兩個版本取聯集：新增的立刻算，刪掉的不算數。
+        standards = {n: "執行四關檢查的流程檔" for n in as_list(as_dict(base_data).get("gate_workflows")) if is_text(n)}
+        standards.update(standard_paths(config_name, base_config))
+        standards.update(standard_paths(config_name, config))
+        labels = [(n, next((label for p, label in standards.items() if covers(p, n)), None)) for n in changed_files]
+        touched = [(n, label) for n, label in labels if label]
+        listed = listed_paths(base_config) | listed_paths(config)
+        check_changed_files(report, changed_files, pr_dir, repo_root, actual_mode, listed, touched)
+        if touched and actual_mode == "major":
+            notes.append(describe_standard_change(config, base_config, touched))
     if actual_mode == "minor":
         card = load_json(report, "MINOR", "MINOR-01", pr_dir / "short-card.json", "小改動短卡")
         check_change_id(report, meta, {"short-card.json": card})
@@ -894,7 +1104,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         if data["GATE3"] is not None:
             check_gate3(report, data["GATE3"])
         if data["GATE4"] is not None:
-            check_gate4(report, data["GATE4"], repo_root, config)
+            check_gate4(report, data["GATE4"], repo_root, config, base_data, notes)
     failed = [c for c in report.checks if not c["passed"]]
     return {
         "result": "PASS" if report.passed else "FAIL",
@@ -902,7 +1112,8 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         "total_checks": len(report.checks),
         "failed_checks": len(failed),
         "duration_ms": int((time.time() - started) * 1000),
-        "known_limitations": [MODEL_LIMIT_NOTE],
+        "known_limitations": [GREEN_NOTE, MODEL_LIMIT_NOTE],
+        "notes": notes,
         "checks": report.checks,
     }
 
@@ -916,6 +1127,9 @@ def to_markdown(result):
     else:
         lines.append("%s，%d 項檢查中有 %d 項沒過。修好下列項目後推送到同一個分支，會自動重新檢查。"
                      % (size, result["total_checks"], result["failed_checks"]))
+    lines += ["", "> " + GREEN_NOTE]
+    if result["notes"]:
+        lines += ["", "### 這次怎麼比對"] + ["- " + note for note in result["notes"]]
     for gate, title in GATE_NAMES.items():
         checks = [c for c in result["checks"] if c["gate"] == gate]
         if not checks:
@@ -943,22 +1157,26 @@ def main(argv=None):
     parser.add_argument("--handoff-issue-json", help="交接議題的內容（JSON 檔）；沒給就只檢查有沒有填議題")
     parser.add_argument("--head-branch", help="這次 PR 的分支名稱")
     parser.add_argument("--pr-number", help="這次 PR 的編號")
+    parser.add_argument("--base-config-json", help="fetch_base_config.py 從目標分支讀出的檢查標準；沒給就不比對目標分支")
     parser.add_argument("--json-out")
     parser.add_argument("--md-out")
     args = parser.parse_args(argv)
     changed = None
     if args.changed_files:
-        text = Path(args.changed_files).read_text(encoding="utf-8")
-        changed = [line.strip() for line in text.splitlines() if line.strip()]
-    handoff = None
-    if args.handoff_issue_json:
+        changed = parse_changed_files(Path(args.changed_files).read_bytes().decode("utf-8", "replace"))
+
+    def supplied(path):
+        """沒指定回傳 None；指定了卻讀不到回傳空的，讓後面的規則擋下。"""
+        if not path:
+            return None
         try:
-            handoff = json.loads(Path(args.handoff_issue_json).read_text(encoding="utf-8"))
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
         except (ValueError, OSError):
-            handoff = {}
-        handoff = {} if handoff is None else handoff
+            return {}
+        return {} if data is None else data
+
     result = run(args.repo_root, args.pr_dir, args.config, args.mode, changed,
-                 handoff, args.head_branch, args.pr_number)
+                 supplied(args.handoff_issue_json), args.head_branch, args.pr_number, supplied(args.base_config_json))
     markdown = to_markdown(result)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

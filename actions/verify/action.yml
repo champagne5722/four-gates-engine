@@ -25,6 +25,12 @@ inputs:
   pr_number:
     description: 這次 PR 的編號
     default: ""
+  base_branch:
+    description: 這次 PR 的目標分支名稱
+    default: ""
+  default_branch:
+    description: 這個 repo 的預設分支名稱
+    default: ""
 runs:
   using: composite
   steps:
@@ -39,13 +45,23 @@ runs:
         GH_TOKEN: ${{ inputs.github_token }}
         HEAD_BRANCH: ${{ inputs.head_branch }}
         PR_NUMBER: ${{ inputs.pr_number }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+        DEFAULT_BRANCH: ${{ inputs.default_branch }}
       run: |
-        extra=()
+        # 檢查標準要從目標分支讀，不能只看這張改動自己帶來的版本。這個檔案一定會傳給驗證器，沒寫成就會擋下。
+        base_json="$RUNNER_TEMP/base-config.json"
+        rm -f "$base_json"
+        extra=("--base-config-json=$base_json")
         # PR 事件簽出的是合併後版本，第一個父節點就是目標分支。
         if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
           # --no-renames：改名要同時列出舊路徑與新路徑，否則把核心檔搬走就能冒充小改動。
           git -C "$REPO_ROOT" -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
-          extra=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          # .gitmodules 可以叫上一行忽略子模組的改動，所以再用不受它影響的指令補一次；重複的由驗證器去掉。
+          git -C "$REPO_ROOT" -c core.quotePath=false diff-tree -r --ignore-submodules=none --no-renames --name-only HEAD^1 HEAD >> "$RUNNER_TEMP/changed-files.txt"
+          extra+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
+            --config="$CONFIG_PATH" --caller-workflow="$GITHUB_WORKFLOW_REF" \
+            --base-branch="$BASE_BRANCH" --default-branch="$DEFAULT_BRANCH" --out "$base_json"
           if [ -n "$GH_TOKEN" ]; then
             issue_json="$RUNNER_TEMP/handoff-issue.json"
             rm -f "$issue_json"
@@ -55,6 +71,11 @@ runs:
             if [ -n "$HEAD_BRANCH" ]; then extra+=("--head-branch=$HEAD_BRANCH"); fi
             if [ -n "$PR_NUMBER" ]; then extra+=("--pr-number=$PR_NUMBER"); fi
           fi
+        elif [ "$GITHUB_EVENT_NAME" = "merge_group" ]; then
+          echo '{"status": "merge_group"}' > "$base_json"
+        else
+          # 沒有目標分支就無法確認分級；不擋的話，把觸發條件改成 push 就能拿到綠燈。
+          echo '{"status": "not_pull_request"}' > "$base_json"
         fi
         python3 -I "$ACTION_PATH/../../engine/verify_gates.py" \
           --repo-root "$REPO_ROOT" --pr-dir "$REPO_ROOT/$PR_DIR" --config "$REPO_ROOT/$CONFIG_PATH" \
