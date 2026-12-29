@@ -78,6 +78,14 @@ class StaleSheetTests(flow.FlowCase):
         self.assertIn("還原", self.report)
         self.assertNotIn("：通過", self.report)
 
+    def test_only_the_file_name_is_quoted(self):
+        """反引號裡只能是檔名；說明文字包進去，照著複製就找不到檔案。"""
+        self.patch(project_name="新名稱")
+        self.put("src/loan.py", "days = 21\n")
+        self.check()
+        line = next(x for x in self.report.splitlines() if "所以是大改動" in x)
+        self.assertIn("`project-gate.json`（專案設定檔）、`src/loan.py`", line)
+
     def test_only_some_files_updated(self):
         scenarios.fill_major(self.repo, "c-1")
         self.git("checkout", "-q", "main", "--", scenarios.MAJOR_FILES[3])
@@ -125,6 +133,14 @@ class StaleMinorSheetTests(StaleSheetTests):
         self.assertEqual(first_sentence(self.report), "這是上一張的檢查表，這張還沒填")
         self.assert_guide()
         self.assertNotIn("：通過", self.report)
+
+    def test_half_filled_small_change_is_not_called_passed(self):
+        """短卡還是上一張的：開頭說還沒填，下面就不可以又說短卡通過。"""
+        self.put(scenarios.MINOR_FILES[0], {"change_id": "c-1", "mode": "minor"})
+        self.assert_only(self.check(), "META-04", "META-07")
+        self.assertIn("還沒填完", first_sentence(self.report))
+        self.assertIn("### 小改動短卡：檢查表填好後再檢查", self.report)
+        self.assertNotIn("小改動短卡：通過", self.report)
 
     test_only_some_files_updated = test_file_that_never_existed_is_not_called_old = test_no_sheet_at_all = None
 
