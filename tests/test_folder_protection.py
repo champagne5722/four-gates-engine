@@ -155,13 +155,32 @@ class WorkflowEditTests(RuleCase):
                 self.assert_only(self.check(), "META-17")
                 self.assertIn("pr_dir: changes/*", self.report)
 
+    def test_other_settings_file_does_not_reset_past_errors(self):
+        """config_path 指到目標分支上另一個格式正確的 JSON：過去的錯誤次數照算，而且要點名。"""
+        old = "changes/old-1/" + vg.META_FILE
+        self.fill("a-1", "major")
+        self.error("a-1", "E-1")
+        self.assert_only(self.check(), "G4-03")
+        self.put(flow.WORKFLOW, flow.GATES + "    with:\n      pr_dir: changes/*\n      config_path: %s\n" % old)
+        self.assert_only(self.check(config_path=old), "G4-03")
+        self.assertIn("`config_path`", self.standard_changes())
+        self.assertIn("`project-gate.json`", self.standard_changes())
+
+    def test_second_workflow_keeps_the_protection(self):
+        """原本的流程檔沒動，只多一份別的寫法：要點名，但不可以誤說舊紀錄會失去保護。"""
+        self.wire("other/*", ".github/workflows/other.yml")
+        self.fill("a-1", "major")
+        self.assert_only(self.check(caller=".github/workflows/other.yml"))
+        self.assert_named(after="`other/*`")
+        self.assertNotIn("不再受保護", self.report)
+
     def test_changing_the_rule_is_allowed_from_the_next_change_on(self):
         self.wire("other/*")
         self.fill("a-1", "major")
         self.assert_only(self.check())
         self.assertIn("### 檢查標準有變動", self.report)
         self.assert_named(after="`other/*`")
-        self.assertIn("2 份", self.standard_changes())
+        self.assertIn("2 份舊紀錄就不再受保護", self.standard_changes())
         self.assert_only(self.check(event="merge_group"))
         self.land()
         self.start("feat/b")
@@ -306,8 +325,6 @@ class LinkTests(RuleCase):
                 note.symlink_to("../../README.md")
                 self.assert_only(self.check(), "G4-00H")
                 self.assertIn("changes/error-history/" + name, self.report)
-                self.git("add", "-A")
-                self.git("commit", "-q", "-m", "link")
                 tree = fetch_base_config.list_tree(self.repo, "HEAD")
                 item = fetch_base_config.read_history(self.repo, tree, "changes/error-history/")
                 self.assertEqual(item, {"state": "unreadable", "path": "changes/error-history/" + name})
@@ -379,6 +396,7 @@ class RevertTests(RuleCase):
         self.assert_only(self.check(), "META-14", "META-15")
         for text in ("Revert", "`changes/rev-1/`", "只要還原"):
             self.assertIn(text, self.report)
+        self.assertIn("Revert", self.report.split("### 這張要做的事")[0])
         self.follow_the_report()
         self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "說明")
         self.fill("rev-2")

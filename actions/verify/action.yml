@@ -59,9 +59,10 @@ runs:
           # .gitmodules 可以叫上一行忽略子模組的改動，所以再用不受它影響的指令補一次；重複的由驗證器去掉。
           git -C "$REPO_ROOT" -c core.quotePath=false diff-tree -r --ignore-submodules=none --no-renames --name-only HEAD^1 HEAD >> "$RUNNER_TEMP/changed-files.txt"
           extra+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
-          python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
+          # pr_dir 來自這張改動自己的流程檔，不能照單全收；印回來的才是照目標分支規則、這次要用的位置。
+          PR_DIR="$(python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
             --config="$CONFIG_PATH" --caller-workflow="$GITHUB_WORKFLOW_REF" \
-            --base-branch="$BASE_BRANCH" --default-branch="$DEFAULT_BRANCH" --pr-dir="$PR_DIR" --out "$base_json"
+            --base-branch="$BASE_BRANCH" --default-branch="$DEFAULT_BRANCH" --pr-dir="$PR_DIR" --out "$base_json")"
           if [ -n "$GH_TOKEN" ]; then
             issue_json="$RUNNER_TEMP/handoff-issue.json"
             rm -f "$issue_json"
@@ -73,8 +74,8 @@ runs:
             if [ -n "$PR_NUMBER" ]; then extra+=("--pr-number=$PR_NUMBER"); fi
           fi
         elif [ "$GITHUB_EVENT_NAME" = "merge_group" ]; then
-          python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
-            --config="$CONFIG_PATH" --pr-dir="$PR_DIR" --merge-queue --out "$base_json"
+          PR_DIR="$(python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
+            --config="$CONFIG_PATH" --pr-dir="$PR_DIR" --merge-queue --out "$base_json")"
         else
           # 沒有目標分支就無法確認分級；不擋的話，把觸發條件改成 push 就能拿到綠燈。
           echo '{"status": "not_pull_request"}' > "$base_json"

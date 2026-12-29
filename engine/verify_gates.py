@@ -44,8 +44,9 @@ GATE_FILES = {
 META_FILE, CARD_FILE = "change-meta.json", "short-card.json"
 SHEET_FILES = {"minor": [META_FILE, CARD_FILE], "major": [META_FILE] + list(GATE_FILES.values())}
 
-# 每張改動用自己的資料夾時（--pr-dir changes/*），這兩個名字不是改動。
-TEMPLATE_FOLDER, SHARED_FOLDER = "templates", "current"
+# 每張改動用自己的資料夾時（--pr-dir changes/*），這些名字不是改動；設定裡的錯誤歷史位置也一樣。
+SHARED_FOLDER = "current"
+RESERVED_FOLDERS = ("templates", SHARED_FOLDER, "error-history")
 FOLDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 PLACEHOLDER = "這張的代號"
 # 錯誤歷史用資料夾時，裡面可以放的說明檔；其他不是 .json 的檔一律擋下，避免副檔名打錯就漏算。
@@ -402,12 +403,31 @@ def only_folder(base_data):
     """這張改動自己的資料夾名稱；要剛好只有一個，否則回傳 None。"""
     folders = as_dict(as_dict(base_data).get("change_folders"))
     added = folders.get("added")
-    if not (isinstance(added, list) and len(added) == 1 and isinstance(added[0], str)) or folders.get("shared_touched"):
+    if not (isinstance(added, list) and len(added) == 1 and isinstance(added[0], str)):
+        return None
+    # 有連結或分身時，打開的檔可能不是這張的內容，所以連讀都不讀。
+    if any(folders.get(key) for key in ("shared_touched", "links", "clash")):
         return None
     return added[0] if FOLDER_NAME.fullmatch(added[0]) else None
 
 
-def check_folder(report, base_data, top):
+def quoted(folders):
+    return "、".join("`%s/`" % show(n, 200).strip("`") for n in folders[:8]) + (" 等 %d 個" % len(folders) if len(folders) > 8 else "")
+
+
+def restore_commands(base_data, folders, head_branch):
+    """把整個資料夾還原成目標分支的樣子：刪掉的補回、改過的改回、多放的拿掉。"""
+    safe = re.compile(r"[\w.][\w./-]*")
+    branch = base_branch(base_data)
+    where = " ".join(n + "/" for n in folders) if all(safe.fullmatch(n) for n in folders) else "上面列出的資料夾"
+    commands = ["git fetch origin"]
+    if is_text(head_branch) and safe.fullmatch(head_branch):
+        commands.append("git checkout " + head_branch)
+    return "、".join("`%s`" % c for c in commands + [
+        "git restore --source=origin/%s --staged --worktree -- %s" % (branch, where), "git commit -m 還原舊紀錄", "git push"])
+
+
+def check_folder(report, base_data, top, head_branch=None):
     """每張改動用自己的資料夾：找出是哪一個，並確認沒有動到別張的紀錄。回傳名稱，找不到回傳 None。"""
     folders = as_dict(base_data).get("change_folders")
     mine = "%s/%s/" % (top, PLACEHOLDER)
@@ -418,36 +438,78 @@ def check_folder(report, base_data, top):
         report.check("META", "META-14", False, "", "沒有這次改到哪些資料夾的資料，找不出這張的交件檔", "",
                      "本機執行請加上 `--base-config-json`，或直接寫出資料夾；雲端請確認 `pr_dir` 寫成 `changes/*`", [(mine, "")])
         return None
-    added = [n for n in as_list(folders.get("added")) if isinstance(n, str)]
-    old = [n for n in as_list(folders.get("old_touched")) if isinstance(n, str)]
-    links = [n for n in as_list(folders.get("links")) if isinstance(n, str)]
+    added, old, removed, links, clash = (
+        [n for n in as_list(folders.get(key)) if isinstance(n, str)]
+        for key in ("added", "old_touched", "old_removed", "links", "clash"))
+    queue = base_data.get("status") == "merge_group"
     name, where = only_folder(base_data), [("%s/%s/" % (top, n), "") for n in added]
     problem, fix = None, ""
     if len(added) > 1:
         problem = "這張放了 %d 個交件資料夾（%s），看不出要檢查哪一個" % (len(added), "、".join(show(n) for n in added[:8]))
         fix = "一張改動只留一個資料夾，其他的刪掉；如果是兩件事，就分成兩張改動"
+    elif clash:
+        where = [(n + "/", "") for n in clash]
+        problem = "%s 和已經有的名稱或保留的名稱只差大小寫，在 Mac 和 Windows 上會變成同一個資料夾，互相蓋掉" % quoted(clash)
+        fix = "換一個沒用過的名稱；如果是交件資料夾，每個檔的 `change_id` 也要一起改"
     elif folders.get("shared_touched"):
         where = [("%s/%s/" % (top, SHARED_FOLDER), "")]
         problem = "交件檔放在大家共用的舊位置 `%s/%s/`，這個專案已經改成每張改動用自己的資料夾" % (top, SHARED_FOLDER)
         fix = "把這張的交件檔搬到 `%s`，舊位置還原成原本的樣子或整個刪掉。%s" % (mine, naming)
+    elif not added and queue:
+        # 佇列只看得到最後一個 commit 和它的前一個；同一張的前幾個 commit 會被當成目標分支。
+        where = [(mine, "")]
+        problem = "合併佇列的最後一個 commit 裡，沒有新增交件資料夾"
+        if old:
+            problem += "（%s 在前一個 commit 就有了）" % quoted(old)
+        problem += "。最可能的原因是佇列用 rebase，而這張有好幾個 commit；四關檢查不支援這種組合，不代表這張的內容有錯"
+        fix = "請有權限的人把合併佇列的合併方式改成 Merge commit 或 Squash and merge，再重新排入佇列。這張的檔案不用改"
+        old = []
     elif not added:
         where = [(mine, "")]
         problem = "找不到這張改動自己的交件資料夾"
         fix = "新增 `%s`。%s" % (mine, naming)
-    elif name is None:
-        problem, fix = "資料夾名稱 %s 不能用" % show(added[0]), "換一個名稱。" + naming
-    elif added[0] in as_list(folders.get("reused")):
-        problem, fix = "代號 `%s` 已經有別張改動用過（只差大小寫）" % name, "換一個沒用過的代號，資料夾名稱與每個檔的 `change_id` 都要改"
     elif links:
         where = [(n, "") for n in links]
         problem, fix = "資料夾裡有連結檔，實際內容放在別的地方，之後可能被改掉", "改成一般檔案，把內容直接放在這個資料夾裡"
+    elif name is None:
+        problem, fix = "資料夾名稱 %s 不能用" % show(added[0]), "換一個名稱。" + naming
+    if problem and folders.get("overridden"):
+        fix = "流程檔傳來的 `pr_dir` 和目標分支的規則不同；要改規則得等合併後才生效，這次仍照目標分支的 `%s/*`。\n%s" % (top, fix)
     report.check("META", "META-14", problem is None, "找到這張改動自己的資料夾 `%s`" % name, problem, "", fix, where)
+    fix = ["把這些資料夾還原成 `%s` 分支上的樣子，照順序執行：%s。不會下指令就把這一段交給幫你改檔的 AI"
+           % (base_branch(base_data), restore_commands(base_data, old, head_branch)),
+           "這張自己的內容，放在新的資料夾 `%s`" % mine]
+    if set(old) & set(removed):
+        fix.insert(0, "如果這張是按 Revert 退回之前的改動：只要還原這些紀錄資料夾，其他退回的內容都保留，再用自己的新資料夾說明為什麼退回\n"
+                      "退回的內容動到必須嚴審的檔時，這張一樣是大改動，要填 5 個檔、開交接議題、請另一家模型審查；按 Revert 不會省掉這些")
     report.check("META", "META-15", not old, "沒有動到別張改動的紀錄",
-                 "你動到了別張已經合併的紀錄：%s。那是歷史紀錄，不能改、不能刪、不能搬走，也不能拿來當這張的交件檔"
-                 % "、".join("`%s/%s/`" % (top, n) for n in old[:8]), "",
-                 "把這些資料夾%s。這張的內容放在自己的新資料夾 `%s`" % (way_back(base_data), mine),
-                 [("%s/%s/" % (top, n), "") for n in old])
+                 "你%s了別張已經合併的紀錄：%s。那是歷史紀錄，不能改、不能刪、不能搬走，也不能拿來當這張的交件檔或錯誤歷史"
+                 % ("刪掉或搬走" if old and set(old) <= set(removed) else "動到", quoted(old)), "", "\n".join(fix),
+                 [(n + "/", "") for n in old])
+    if not queue:
+        report.check("META", "META-17", folders.get("readable") is True, "流程檔裡讀得出交件資料夾的設定",
+                     "讀不出流程檔裡的 `pr_dir`；合併之後，其他改動就能動到這裡的紀錄而不被發現", "pr_dir",
+                     "在呼叫 `four-gates-check` 的流程檔裡，直接寫成一行 `pr_dir: %s/*`，不要用變數、運算式或換行的寫法" % top,
+                     [(".github/workflows/ 裡執行四關檢查的流程檔", "pr_dir")])
     return name
+
+
+def describe_rule_change(base_data, config_name):
+    """流程檔裡的設定有沒有被這張改動改掉；改了就要讓核准的人看到。"""
+    folders, lines = as_dict(as_dict(base_data).get("change_folders")), []
+    moved = [n for n in as_list(as_dict(base_data).get("config_moved")) if is_text(n)]
+    if moved:
+        lines.append("專案設定檔從 %s 換成 %s（位置：流程檔的 `config_path`）。這次仍會累計原本那一份的錯誤次數，合併後就只看新的。"
+                     "不是故意的，就把它改回去。" % ("、".join(show(n, 200) for n in moved), show(config_name, 200)))
+    if as_dict(base_data).get("status") != "ok" or not folders.get("rule_change"):
+        return lines
+    before, after = ("、".join(show(v) for v in as_list(group) if is_text(v)) for group in folders["rule_change"])
+    if not before:
+        return lines + ["這張開始改用每張自己的資料夾：%s（位置：流程檔的 `pr_dir`）。" % (after or "沒有設定")]
+    line = "交件資料夾的規則從 %s 改成 %s（位置：流程檔的 `pr_dir`）。這次仍照 `%s/*` 檢查。" % (before, after or "沒有設定", folders.get("top"))
+    if folders.get("unprotected"):
+        line += "**合併之後，原本位置的 %d 份舊紀錄就不再受保護，** 後面的改動可以改掉或刪掉它們。" % folders["unprotected"]
+    return lines + [line + "不是故意的，就把它改回去。"]
 
 
 def check_change_id(report, meta, artifacts):
@@ -693,10 +755,15 @@ def describe_standard_change(config, base_config, touched, config_name):
     return lines
 
 
-def way_back(base_data):
-    """不小心改到時怎麼還原；分支名稱來自目標分支，不是這張改動能寫的內容。"""
+def base_branch(base_data):
+    """目標分支的名稱；來自 GitHub，不是這張改動能寫的內容。"""
     branch = as_dict(base_data).get("base_branch")
-    branch = branch if is_text(branch) and re.fullmatch(r"[\w./-]+", branch) else "main"
+    return branch if is_text(branch) and re.fullmatch(r"[\w./-]+", branch) else "main"
+
+
+def way_back(base_data):
+    """不小心改到時怎麼還原。"""
+    branch = base_branch(base_data)
     return ("還原成 `%s` 分支上的樣子（那裡原本沒有的檔就刪掉），再推送一次。"
             "還原指令是 `git checkout origin/%s -- 檔案路徑`，不會下指令就把這句話交給幫你改檔的 AI" % (branch, branch))
 
@@ -1109,7 +1176,7 @@ def load_error_history(report, repo_root, config):
             return bad("不是資料夾")
         base = Path(repo_root).resolve()
         files = [(p, p.relative_to(base).as_posix()) for p in sorted(target.rglob("*"))
-                 if p.name not in HISTORY_NOTES and (p.is_symlink() or not p.is_dir())]
+                 if p.is_symlink() or not (p.is_dir() or p.name in HISTORY_NOTES)]
     counts = {}
     for path, name in files:
         if name and (path.is_symlink() or path.suffix != ".json"):
@@ -1145,8 +1212,11 @@ def count_history(data):
     return counts, None
 
 
-def keep_base_counts(report, history, base_data, notes):
-    """同一張改動不能把過去的次數改少：每種錯誤取兩個版本中較大的次數。"""
+def keep_base_counts(report, history, base_data, notes, warnings=None):
+    """同一張改動不能把過去的次數改少：每種錯誤取兩個版本中較大的次數。
+
+    改用一筆一檔的專案，次數變少要寫進 warnings，放在報告的顯眼處：最常見的原因是切換時忘了搬舊檔。
+    """
     merged, lowered = dict(history), set()
     for item in as_list(as_dict(base_data).get("error_histories")):
         item = as_dict(item)
@@ -1166,12 +1236,17 @@ def keep_base_counts(report, history, base_data, notes):
     if lowered:
         notes.append("這張改動把 %s 的歷史次數改少或拿掉了；這次仍照目標分支的次數計算。"
                      % "、".join(show(k) for k in sorted(lowered)[:8]))
+        if warnings is not None:
+            warnings.append("**過去的錯誤次數變少了：%s。** 這次仍照原本的次數計算，但合併後就照新的算，之後再犯可能不會被擋。"
+                            "如果是切換成一筆一檔時忘了搬，請把原本的錯誤歷史檔搬進新的資料夾，例如 `changes/error-history/before.json`，內容不用改。"
+                            % "、".join("%s 從 %d 次%s" % (show(k), merged[k], "變成 %d 次" % history[k] if history.get(k) else "歸零")
+                                       for k in sorted(lowered)[:8]))
     return merged
 
 
-def check_gate4(report, data, repo_root, config, base_data, notes):
+def check_gate4(report, data, repo_root, config, base_data, notes, warnings=None):
     gate = "GATE4"
-    history = keep_base_counts(report, load_error_history(report, repo_root, config), base_data, notes)
+    history = keep_base_counts(report, load_error_history(report, repo_root, config), base_data, notes, warnings)
     errors = data.get("errors")
     clean = data.get("no_errors_confirmed") is True
     ok = isinstance(errors, list) and clean == (len(errors) == 0)
@@ -1250,7 +1325,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
     config = config or {}
     if as_dict(base_data).get("status") == "ok":
         check_links(report, config_name, config, [n for n in as_list(base_data.get("links")) if is_text(n)])
-    own = check_folder(report, base_data, top) if top else None
+    own = check_folder(report, base_data, top, head_branch) if top else None
     meta = None
     if own or not top:
         meta = load_json(report, "META", "META-01", pr_dir / "change-meta.json", "改動分級")
@@ -1270,6 +1345,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         strict = strict_files(changed_files, listed_paths(base_config) | listed_paths(config), touched)
         if readable or removed:
             changes = describe_standard_change(config if readable else None, base_config, touched, config_name)
+        changes += describe_rule_change(base_data, config_name)
         if actual_mode:
             check_changed_files(report, changed_files, actual_mode, strict, way_back(base_data))
     if actual_mode == "minor":
@@ -1292,10 +1368,13 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         if data["GATE3"] is not None:
             check_gate3(report, data["GATE3"])
         if data["GATE4"] is not None:
-            check_gate4(report, data["GATE4"], repo_root, config, base_data, notes)
+            path = config.get("error_history_path")
+            check_gate4(report, data["GATE4"], repo_root, config, base_data, notes,
+                        changes if top or (isinstance(path, str) and path.endswith("/")) else None)
     sheet = sheet_state(pr_dir, folder, changed_files, actual_mode)
     folders = as_dict(as_dict(base_data).get("change_folders"))
-    if top and own is None and (not folders or folders.get("added") or folders.get("shared_touched")):
+    if top and own is None and (not folders or as_dict(base_data).get("status") == "merge_group"
+                                or any(folders.get(key) for key in ("added", "shared_touched", "clash"))):
         sheet["state"] = "unclear"  # 有交件檔，只是看不出是哪一份；原因由 META-14 說明
     failed = [c for c in report.checks if not c["passed"]]
     return {
@@ -1307,7 +1386,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         "known_limitations": [GREEN_NOTE, MODEL_LIMIT_NOTE],
         "notes": notes,
         "standard_changes": changes,
-        "sheet": dict(sheet, top=top, no_folder=top is not None and own is None,
+        "sheet": dict(sheet, top=top, reserved=[n for n in as_list(folders.get("reserved")) if is_text(n)], no_folder=top is not None and own is None,
                       strict_files=strict,
                       way_back=way_back(base_data), project_templates=(repo_root / "changes/templates").is_dir()),
         "checks": report.checks,
@@ -1372,6 +1451,10 @@ def opening(result, bad):
         return ["**這是上一張的檢查表，這張還沒填%s。**" % ("完" if updated else ""), "", text + code] + sheet_guide(sheet, bad)
     if sheet["state"] == "missing":
         text = "這張要附交件檔，放在 `%s`；目前找不到 `%s`。" % (folder, folder + META_FILE)
+        if sheet["reserved"]:
+            text += "%s 是保留給範本或錯誤歷史的，不能當交件資料夾。" % quoted(sheet["reserved"])
+        if "META-15" in codes:
+            text += "如果這張是按 Revert 退回之前的改動，先看下面「改動分級」那一段怎麼把紀錄補回來。"
         return ["**這張還沒有檢查表。**", "", text + code] + sheet_guide(sheet, bad)
     if sheet["state"] == "partial":
         old = len(stale) - len(sheet["absent"])
@@ -1392,7 +1475,7 @@ def about_this_change(check, sheet):
         # META-04 與還沒填的檔，開頭已經講了。
         return check["rule_id"] != "META-04" and not all(
             p["file"] in {sheet["folder"] + n for n in sheet["stale"]} for p in check["where"])
-    own = ("META-15", "META-16") if sheet["no_folder"] else ("META-14", "META-15", "META-16")
+    own = ("META-15", "META-16", "META-17") + (() if sheet["no_folder"] else ("META-14",))
     return check["rule_id"] in ("META-00", "META-12", "META-13", "G4-00H") + own
 
 

@@ -311,8 +311,9 @@ class BypassTests(OwnFolderCase):
         self.put(flow.WORKFLOW, flow.GATES + "    with:\n      pr_dir: changes/old-1\n")
         self.pr_dir = "changes/old-1"
         result = self.check()
-        self.assert_only(result, "META-04")
-        self.assertIn("這是上一張的檢查表，這張還沒填", self.report)
+        # 規則以目標分支為準，所以是找不到這張自己的資料夾，而不是去看流程檔指到的那一份
+        self.assert_only(result, "META-14")
+        self.assertIn("這張還沒有檢查表", self.report)
 
     def test_folder_list_must_be_available(self):
         self.fill("a-1")
@@ -329,8 +330,10 @@ class BypassTests(OwnFolderCase):
         self.commit("a")
         for pattern in ("*", "*/*", "../changes/*", "/changes/*", "changes/**", "changes/a-*"):
             with self.subTest(pattern=pattern):
+                self.assertIsNone(fetch_base_config.own_folder_top(pattern))
+                # 目標分支已經啟用，寫成看不懂的樣子也不會變成沒有啟用
                 data = fetch_base_config.collect(self.repo, "HEAD^1", "project-gate.json", pr_dir=pattern)
-                self.assertIsNone(data["change_folders"])
+                self.assertEqual((data["pr_dir"], data["change_folders"]["overridden"]), ("changes/*", True))
 
 
 class HistoryFolderTests(OwnFolderCase):
