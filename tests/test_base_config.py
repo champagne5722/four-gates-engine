@@ -459,6 +459,59 @@ for _subject in TABLE:
                     lambda self, a=_subject, b=_state: self.run_cell(a, b))
 
 
+class UnusedDefaultTests(FlowCase):
+    """目標分支用的是 custom.json，而且正常；旁邊沒在用的 project-gate.json 不可以影響結果。"""
+    history = "{壞掉"
+
+    def prepare(self):
+        self.put("custom.json", CONFIG)
+        self.put("old-history.json", self.history)
+        self.patch(error_history_path="old-history.json", major_only_paths=["README.md"],
+                   must_cite=["knowledge/rules.md", "knowledge/notes.md"])
+
+    def setUp(self):
+        super().setUp()
+        self.branch()
+
+    def test_broken_history_of_unused_settings_does_not_block(self):
+        self.put("src/loan.py", "days = 21\n")
+        self.assert_only(self.major(config_path="custom.json"))
+        self.assertNotIn("old-history.json", self.report)
+
+    def test_list_and_must_cite_of_unused_settings_do_not_count(self):
+        self.put("README.md", "改字")
+        self.put("knowledge/notes.md", "改筆記")
+        self.assert_only(self.minor(config_path="custom.json"))
+
+    def test_broken_unused_settings_do_not_block(self):
+        self.put("project-gate.json", "{壞掉")
+        self.commit("broken leftover")
+        self.git("branch", "-f", "main")
+        self.patch()
+        scenarios.fill_major(self.repo)
+        self.git("checkout", "-q", "--", "project-gate.json")
+        self.assert_only(self.check(config_path="custom.json"))
+
+    def test_active_settings_still_count(self):
+        self.put("src/loan.py", "days = 21\n")
+        self.assert_only(self.minor(config_path="custom.json"), "META-05")
+
+
+class UnusedHistoryCountTests(FlowCase):
+    prepare = UnusedDefaultTests.prepare
+    history = json.dumps({"errors": [{"id": "E-9", "occurrence_count": 5}]})
+
+    def test_counts_of_unused_settings_are_not_added(self):
+        self.branch()
+        scenarios.fill_major(self.repo)
+        self.put("changes/current/gate4-error-shift-left.json", {
+            "change_id": "c-1", "no_errors_confirmed": False,
+            "errors": [{"id": "E-9", "trigger_condition": "重複借閱", "root_cause": "沒檢查", "category": "P3",
+                        "occurrence_count": 1, "high_loss": False, "upgraded_to_check": False,
+                        "new_check_or_test_ref": ""}]})
+        self.assert_only(self.check(config_path="custom.json"))
+
+
 class ListedPathTests(FlowCase):
     """清單裡的路徑是連結、經過連結，或在子模組裡。"""
     def prepare(self):
