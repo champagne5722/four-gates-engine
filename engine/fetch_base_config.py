@@ -5,7 +5,8 @@
           --out <file> [--caller-workflow <GITHUB_WORKFLOW_REF>] [--base-branch <name>] [--default-branch <name>]
 
 只讀 git 裡已提交的內容，不讀工作目錄，所以這張改動怎麼改檔都影響不到目標分支的版本。
-讀不到時會寫明原因，由 verify_gates.py 擋下；不會當成沒有設定。
+每個檔案都記下狀態：missing（不存在）、unreadable（讀不到）、bad_format（不是 JSON）、ok；
+內容對不對、要不要擋，都由 verify_gates.py 決定。
 """
 import argparse
 import json
@@ -33,19 +34,35 @@ def git(root, *args, ok=(0,)):
     return done.stdout
 
 
-def read_json(root, commit, path):
-    """回傳某個版本的 JSON 內容；檔案不存在回傳 None，其他讀不到的情況丟出 ReadError。"""
-    listed = git(root, "ls-tree", "-z", commit, "--", posixpath.normpath(path)).split(b"\0")[0]
-    if not listed:
-        return None
-    mode, kind, blob = listed.split(b"\t", 1)[0].decode("ascii").split()
-    # 連結檔的內容只是另一個檔名；跟著走會讓「真正的設定在哪裡」變得含糊，直接擋下。
-    if kind != "blob" or not mode.startswith("100"):
-        raise ReadError("不是一般檔案")
+def list_tree(root, commit):
+    """回傳某個版本的所有檔案：{路徑: (模式, 內容代號)}。"""
+    tree = {}
+    for line in git(root, "ls-tree", "-r", "-z", commit).split(b"\0"):
+        if line:
+            info, name = line.split(b"\t", 1)
+            mode, _, blob = info.decode("ascii").split()
+            tree[name.decode("utf-8", "replace")] = (mode, blob)
+    return tree
+
+
+def links_in(tree):
+    return {name for name, (mode, _) in tree.items() if mode == "120000"}
+
+
+def read_json(root, tree, path):
+    path = posixpath.normpath(path)
+    mode, blob = tree.get(path, (None, None))
+    if mode is None:
+        # 上層是連結、或這個名稱其實是資料夾：東西在，只是不能這樣讀，不能說成不存在。
+        there = any(path.startswith(link + "/") for link in links_in(tree)) or any(n.startswith(path + "/") for n in tree)
+        return {"state": "unreadable" if there else "missing"}
+    if not mode.startswith("100"):
+        return {"state": "unreadable"}
+    raw = git(root, "cat-file", "blob", blob)
     try:
-        return json.loads(git(root, "cat-file", "blob", blob).decode("utf-8"))
+        return {"state": "ok", "data": json.loads(raw.decode("utf-8"))}
     except (ValueError, RecursionError):
-        raise ReadError("不是有效的 JSON")
+        return {"state": "bad_format"}
 
 
 def gate_workflows(root, base, caller):
@@ -61,48 +78,23 @@ def gate_workflows(root, base, caller):
     return sorted(found)
 
 
-def error_histories(root, base, configs):
-    """讀目標分支的錯誤歷史。兩個版本設定的路徑都查，改路徑也不能把次數歸零。"""
-    paths = {posixpath.normpath(c["error_history_path"]) for c in configs
-             if isinstance(c, dict) and isinstance(c.get("error_history_path"), str) and c["error_history_path"].strip()}
-    result = []
-    for path in sorted(paths):
-        try:
-            data = read_json(root, base, path)
-        except ReadError:
-            result.append({"path": path, "readable": False})
-        else:
-            if data is not None:
-                result.append({"path": path, "readable": True, "data": data})
-    return result
-
-
 def collect(root, base, config_path, caller=None):
     try:
         base = git(root, "rev-parse", "--verify", "--quiet", base + "^{commit}").decode("ascii").strip()
-    except ReadError:
-        return {"status": "error", "reason": "找不到目標分支的版本"}
-    try:
-        config = read_json(root, base, config_path)
-        workflows = gate_workflows(root, base, caller)
+        tree, head_tree = list_tree(root, base), list_tree(root, "HEAD")
+        target = read_json(root, tree, config_path)
+        # 設定檔換位置時，新位置在目標分支一定不存在；再看一次預設位置，免得原本的清單跟著消失。
+        previous = read_json(root, tree, DEFAULT_CONFIG)
+        # 兩個版本設定的歷史檔都查，改路徑也不能把次數歸零。
+        settings = [item.get("data") for item in (target, previous, read_json(root, head_tree, config_path))]
+        paths = {c["error_history_path"] for c in settings
+                 if isinstance(c, dict) and isinstance(c.get("error_history_path"), str)}
+        histories = [dict(read_json(root, tree, path), path=path) for path in sorted(paths)]
+        return {"status": "ok", "target": target, "previous": previous, "error_histories": histories,
+                "gate_workflows": gate_workflows(root, base, caller),
+                "links": sorted(links_in(tree) | links_in(head_tree))}
     except ReadError as error:
         return {"status": "error", "reason": str(error)}
-
-    def optional(commit, path):
-        try:
-            return read_json(root, commit, path)
-        except ReadError:
-            return None
-
-    # 設定檔換位置時，新位置在目標分支一定不存在；再看一次預設位置，免得原本的清單跟著消失。
-    previous = optional(base, DEFAULT_CONFIG) if config is None else None
-    histories = error_histories(root, base, (config, previous, optional("HEAD", config_path)))
-    data = {"status": "missing" if config is None else "ok", "gate_workflows": workflows, "error_histories": histories}
-    if config is not None:
-        data["config"] = config
-    if previous is not None:
-        data["previous_config"] = previous
-    return data
 
 
 def main(argv=None):

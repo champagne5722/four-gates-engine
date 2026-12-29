@@ -468,7 +468,7 @@ class ListedPathTests(FlowCase):
         self.patch(major_only_paths=list(paths))
 
     def test_link_in_both_versions(self):
-        for path in ("alias/", "alias", "alias/secret.py", "./alias/"):
+        for number, path in enumerate(("alias/", "alias", "alias/secret.py", "./alias/")):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "-B", "main")
                 if not (self.repo / "alias").is_symlink():
@@ -476,8 +476,9 @@ class ListedPathTests(FlowCase):
                 self.listed(path)
                 self.commit("link")
                 self.git("checkout", "-q", "-B", "feat/a")
-                self.put("real/secret.py", "x = '%s'\n" % path)
-                result = self.minor()
+                self.put("real/secret.py", "x = %d + 5\n" % number)
+                scenarios.fill_minor(self.repo, "c-%d" % number)
+                result = self.check()
                 self.assert_only(result, "META-13")
                 self.assertIn("實際路徑", self.report)
 
@@ -520,7 +521,8 @@ class ListedPathTests(FlowCase):
 
         first = self.git("rev-parse", "HEAD")
         (self.repo / "vendor").mkdir()
-        for path, blocked in (("vendor/secret.py", True), ("vendor/", True), ("vendor", True), ("vendor-other/a.py", False)):
+        cases = (("vendor/secret.py", True), ("vendor/", True), ("vendor", True), ("vendor-other/a.py", False))
+        for number, (path, blocked) in enumerate(cases):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "-B", "main")
                 self.listed(path)
@@ -529,9 +531,7 @@ class ListedPathTests(FlowCase):
                 self.git("commit", "-q", "-m", "submodule")
                 second = self.git("rev-parse", "HEAD")
                 self.git("checkout", "-q", "-B", "feat/a")
-                scenarios.fill_minor(self.repo, "c-1")
-                self.put("changes/current/change-meta.json", {"change_id": "c-1", "mode": "minor", "title": path})
-                self.put("changes/current/short-card.json", dict(base.CARD, note=path))
+                scenarios.fill_minor(self.repo, "c-%d" % number)
                 pin(second)
                 result = self.check()
                 self.assert_only(result, *(["META-05"] if blocked else []))
