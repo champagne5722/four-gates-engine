@@ -243,8 +243,12 @@ class WhereTests(base.GateCase):
     def test_other_rules(self):
         cards = [FOLDER + "change-meta.json", FOLDER + "short-card.json"]
         config = self.repo / "project-gate.json"
-        self.assert_located(vg.run(self.repo, self.pr))
+        for content in ("{壞掉", "[]", '{"mode": "tiny"}'):
+            (self.pr / "change-meta.json").write_text(content, encoding="utf-8")
+            self.assert_located(vg.run(self.repo, self.pr))
         self.assert_located(self.minor({"touches_ceo_risks": True, "change_id": "c-0", "author_model": ""}))
+        (self.pr / "short-card.json").unlink()
+        self.assert_located(vg.run(self.repo, self.pr))
         self.assert_located(self.major({"handoff_issue": "", "change_id": ""}))
         self.assert_located(self.major(mode="minor"))
         self.assert_located(self.major(handoff_issue_data={"status": "error"}))
