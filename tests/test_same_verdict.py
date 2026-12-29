@@ -5,11 +5,12 @@
 
 以後如果刻意要改判定，請把 BASELINE 換成改判定之後的 commit，並在 PR 說明寫清楚改了什麼。
 """
+import contextlib
+import io
 import json
 import os
 import re
 import subprocess
-import sys
 import types
 import unittest
 from pathlib import Path
@@ -72,7 +73,7 @@ class SameVerdictTests(unittest.TestCase):
                 args += ["--changed-files", str(temp / "changed-files.txt"), "--head-branch", "feat/a", "--pr-number", "7"]
                 if (temp / "handoff-issue.json").exists():
                     args += ["--handoff-issue-json", str(temp / "handoff-issue.json")]
-            with mock.patch.object(sys, "stdout", mock.Mock()):
+            with contextlib.redirect_stdout(io.StringIO()):
                 OLD.main(args)
             compare(result, json.loads((case.top / "old.json").read_text(encoding="utf-8")), case.id())
             return result
@@ -80,7 +81,7 @@ class SameVerdictTests(unittest.TestCase):
         suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in cases)
         outcome = unittest.TestResult()
         with mock.patch.object(vg, "run", run), mock.patch.object(flow.FlowCase, "check", check), \
-                mock.patch.object(sys, "stdout", mock.Mock()):
+                contextlib.redirect_stdout(io.StringIO()):
             suite.run(outcome)
         self.assertEqual(different, [])
         self.assertEqual([text for _, text in outcome.failures + outcome.errors], [])
