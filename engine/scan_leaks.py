@@ -12,6 +12,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# 公開之後才發現、已決定不改寫歷史的舊合併紀錄。只略過這一筆的「作者」欄位；提交者、訊息與檔案照樣要查。
+# 只認完整的 40 碼，任何新的 commit 都不可能同號。不做成參數或設定檔，免得變成大家都能用的後門。
+LEGACY_AUTHOR_EMAIL_SHAS = frozenset({"548bb4046cde85aaa534a564ca29d9e5a1fcd7e3"})
+
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
 SAFE_EMAIL = re.compile(r"@(?:[\w-]+\.)*example\.(?:com|net|org)$|^git@github\.com$", re.IGNORECASE)
 
@@ -67,6 +71,9 @@ def is_noreply(email):
 
 def scan_git_log(root):
     """檢查目前版本可追溯到的每個 commit：作者、提交者與訊息內文都不能有個人信箱。"""
+    def personal(email):
+        return not is_noreply(email) and not SAFE_EMAIL.search(email)
+
     log = subprocess.run(["git", "-C", str(root), "log", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e"],
                          check=True, capture_output=True).stdout.decode("utf-8", errors="replace")
     email_pattern = RULES[0][2]
@@ -75,9 +82,13 @@ def scan_git_log(root):
         if not record.strip():
             continue
         commit, author, committer, body = record.strip().split("\x1f", 3)
-        emails = {author, committer} | set(email_pattern.findall(body))
+        emails = {committer} | set(email_pattern.findall(body))
+        if commit in LEGACY_AUTHOR_EMAIL_SHAS and personal(author):
+            print("提醒：已依固定清單略過舊合併紀錄 %s 的作者信箱；這一筆的其他欄位與其他 commit 照樣檢查" % commit)
+        else:
+            emails.add(author)
         for email in sorted(emails):
-            if not is_noreply(email) and not SAFE_EMAIL.search(email):
+            if personal(email):
                 findings.append({"rule_id": "GIT_EMAIL", "label": "commit 紀錄含個人信箱",
                                  "file": "commit " + commit[:10], "line": 0, "excerpt": mask(email)})
     return findings

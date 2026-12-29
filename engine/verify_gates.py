@@ -1308,7 +1308,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         "notes": notes,
         "standard_changes": changes,
         "sheet": dict(sheet, top=top, no_folder=top is not None and own is None,
-                      strict_files=None if strict is None else [n + label for n, label in strict],
+                      strict_files=strict,
                       way_back=way_back(base_data), project_templates=(repo_root / "changes/templates").is_dir()),
         "checks": report.checks,
     }
@@ -1341,7 +1341,7 @@ def sheet_guide(sheet, checks):
              "   - **大改動**：其他全部都算。不確定就當大改動。"]
     if strict:
         lines.append("   - 這張動到了必須嚴審的檔：%s，所以是大改動。如果是不小心改到，就把它%s。%s"
-                     % (name_files([(n, "") for n in strict]), sheet["way_back"], "（規則 META-05）" if "META-05" in rules else ""))
+                     % (name_files(strict), sheet["way_back"], "（規則 META-05）" if "META-05" in rules else ""))
     elif strict is not None and "META-12" not in rules:
         lines.append("   - 這張目前沒有動到必須嚴審的檔，所以看上面的條件決定。")
     if sheet["top"]:
@@ -1415,7 +1415,7 @@ def to_markdown(result):
         if items:
             lines += ["", "### %s：%d 項沒過" % (title, len(items))]
         elif ran and sheet["state"] in ("current", "partial", "unclear"):
-            waiting = any(c["gate"] == gate for c in bad) or GATE_FILES.get(gate) in sheet["stale"]
+            waiting = any(c["gate"] == gate for c in bad) or {"MINOR": CARD_FILE, **GATE_FILES}.get(gate) in sheet["stale"]
             if waiting and gate == "META":  # 只剩「還沒填完」，開頭講過了
                 continue
             lines += ["", "### %s：%s" % (title, "檢查表填好後再檢查" if waiting else "通過")]
