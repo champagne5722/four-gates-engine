@@ -49,6 +49,8 @@ def action_script():
 
 class FlowCase(unittest.TestCase):
     config = CONFIG
+    pr_dir = "changes/current"
+    head = "feat/a"
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -95,13 +97,13 @@ class FlowCase(unittest.TestCase):
         """仿照 GitHub：把分支併進目標分支、淺層簽出合併版本，再執行流程裡的腳本。"""
         self.commit("change")
         self.git("checkout", "-q", "--detach", "main")
-        self.git("merge", "-q", "--no-ff", "-m", "merge", "feat/a")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", self.head)
         self.git("branch", "-f", "pr-merge")
         target = self.top / "target"
         shutil.rmtree(str(target), ignore_errors=True)
         subprocess.run(["git", "clone", "-q", "--depth", "2", "--branch", "pr-merge", self.repo.as_uri(), str(target)],
                        check=True, capture_output=True)
-        self.git("checkout", "-q", "feat/a")
+        self.git("checkout", "-q", self.head)
         temp, tools = self.top / "temp", self.top / "bin"
         temp.mkdir(exist_ok=True)
         tools.mkdir(exist_ok=True)
@@ -115,8 +117,8 @@ class FlowCase(unittest.TestCase):
             if path.exists():
                 path.unlink()
         env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], PYTHONIOENCODING="utf-8",
-                   ACTION_PATH=str(ROOT / "actions/verify"), REPO_ROOT=str(target), PR_DIR="changes/current",
-                   CONFIG_PATH=config_path, JSON_OUT=str(out), MD_OUT=str(report), GH_TOKEN="x", HEAD_BRANCH="feat/a",
+                   ACTION_PATH=str(ROOT / "actions/verify"), REPO_ROOT=str(target), PR_DIR=self.pr_dir,
+                   CONFIG_PATH=config_path, JSON_OUT=str(out), MD_OUT=str(report), GH_TOKEN="x", HEAD_BRANCH=self.head,
                    PR_NUMBER="7", BASE_BRANCH=base_ref, DEFAULT_BRANCH="main", GITHUB_EVENT_NAME=event,
                    GITHUB_REPOSITORY="owner/library", RUNNER_TEMP=str(temp),
                    GITHUB_WORKFLOW_REF="owner/library/%s@refs/pull/7/merge" % caller)
