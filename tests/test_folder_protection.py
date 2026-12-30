@@ -134,7 +134,7 @@ class WorkflowEditTests(RuleCase):
 
     def test_every_way_of_writing_it_is_understood(self):
         for line in ("pr_dir: 'changes/*'", 'pr_dir: "changes/*"  # 說明', "'pr_dir' : changes/*", "pr_dir: changes/*/",
-                     "{engine_ref: x, pr_dir: changes/*}"):
+                     "{engine_ref: x, pr_dir: changes/*}", "pr_dir: >-\n        changes/*"):
             with self.subTest(line=line):
                 self.git("checkout", "-q", "main")
                 self.put(flow.WORKFLOW, flow.GATES + ("    with: %s\n" if line[0] == "{" else "    with:\n      %s\n") % line)
@@ -147,7 +147,7 @@ class WorkflowEditTests(RuleCase):
 
     def test_unreadable_way_of_writing_it_cannot_be_merged(self):
         """目標分支上的寫法讀不出來，下一張就保護不到；所以在進目標分支之前就要擋。"""
-        for text in ("      pr_dir: ${{ vars.PR_DIR }}\n", "      pr_dir: >-\n        changes/*\n", "      # pr_dir: changes/*\n"):
+        for text in ("      pr_dir: ${{ vars.PR_DIR }}\n", "      pr_dir: ${{ inputs.dir || 'changes/*' }}\n", "      # pr_dir: changes/*\n"):
             with self.subTest(text=text):
                 self.start("feat/a")
                 self.wire("changes/*", text=flow.GATES + "    with:\n" + text)
