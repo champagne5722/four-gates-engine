@@ -20,6 +20,7 @@ import test_base_config as flow
 import test_engine as base
 import test_exception_scenarios as scenarios
 import test_messages as messages
+import test_workflow_reading as reading
 
 import verify_gates as vg
 
@@ -117,7 +118,8 @@ class SameVerdictTests(unittest.TestCase):
     def test_whole_flow(self):
         failed = self.replay(flow.FlowTests, flow.FirstWiringTests, flow.BrokenTargetTests, flow.UnusedDefaultTests,
                              flow.UnusedHistoryCountTests, flow.ListedPathTests, messages.StaleSheetTests,
-                             messages.StaleMinorSheetTests, messages.RemovedItemTests, messages.StrictFileTests, at_least=60)
+                             messages.StaleMinorSheetTests, messages.RemovedItemTests, messages.StrictFileTests,
+                             reading.LookAlikeTests, at_least=80)
         self.assertLessEqual({"META-04", "META-05", "META-12", "META-13", "G4-03"}, failed)
 
     def test_unreadable_standards(self):

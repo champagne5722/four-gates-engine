@@ -21,12 +21,20 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_gates import HISTORY_NOTES, RESERVED_FOLDERS, SHARED_FOLDER, SHEET_FILES, count_history  # noqa: E402
+from read_yaml import YamlError, read_yaml  # noqa: E402
+from verify_gates import (HISTORY_NOTES, RESERVED_FOLDERS, SHARED_FOLDER, SHEET_FILES,  # noqa: E402
+                          as_dict, as_list, count_history, show)
 
 ENGINE_WORKFLOW = "four-gates-check"
 WORKFLOWS = ".github/workflows/"
-SETTING_LINE = r"""(?:^|[\s{,])["']?%s["']?\s*:\s*(?:"([^"]*)"|'([^']*)'|([^\s"',{}][^,{}]*))"""
+SETTING_LINE = r"""(?:^|[\s{,])["']?pr_dir["']?\s*:\s*(?:"([^"]*)"|'([^']*)'|([^\s"',{}][^,{}]*))"""
 DEFAULT_CONFIG = "project-gate.json"
+# 真正會執行四關引擎的兩種寫法：工作呼叫共用流程，或步驟直接呼叫檢查動作。
+ENGINE_JOB = re.compile(r"(?:[.$]|[^/@\s]+/[^/@\s]+)/\.github/workflows/four-gates-check\.ya?ml(?:@\S+)?")
+ENGINE_STEP = re.compile(r"[^/@\s]+/four-gates-engine/actions/verify/?@\S+", re.IGNORECASE)
+ENGINE_DEFAULTS = {"pr_dir": "changes/current", "config_path": DEFAULT_CONFIG}
+FORWARDED = re.compile(r"\$\{\{\s*inputs(?:\.([\w-]+)|\[\s*'([^']+)'\s*\])\s*\}\}", re.IGNORECASE)
+QUOTED_VALUE = re.compile(r"\$\{\{\s*'((?:[^']|'')*)'\s*\}\}")
 
 
 class ReadError(Exception):
@@ -99,31 +107,133 @@ def read_history(root, tree, path):
 
 def own_folder_top(pr_dir):
     """pr_dir 是 changes/* 時回傳 changes/；其他寫法代表固定位置，回傳 None。"""
-    match = re.fullmatch(r"((?:[^/*]+/)+)\*/?", pr_dir or "")
+    match = re.fullmatch(r"((?:[^/*]+/)+)\*/?", (pr_dir or "").strip())
     if not match or posixpath.normpath(match.group(1)) + "/" != match.group(1) or match.group(1).startswith("../"):
         return None
     return match.group(1)
 
 
-def workflow_values(root, tree, key):
-    """某個版本的流程檔裡，key 直接寫了哪些值。
+def look_up(inputs, key):
+    """某個輸入寫了什麼值；GitHub 不分輸入名稱的大小寫。沒寫就回傳空清單。"""
+    return [value for name, value in inputs.items() if name.casefold() == key]
 
-    看那個版本裡每一份和四關有關的流程檔，不看這次是哪一份觸發的，所以改名、換一份來觸發都躲不掉。
-    只用標準函式庫，所以只認直接寫出來的值；認不出來的寫法由 META-17 擋在合併之前。
+
+def calls_in(name, doc):
+    """流程檔裡每一個「呼叫別人」的地方：(檔名, 呼叫誰, with 的內容, 是不是步驟)。
+
+    只看 jobs 底下的工作與步驟，所以註解、env、run 裡的文字、別的工作的設定都不會混進來。
+    """
+    for job in as_dict(as_dict(doc).get("jobs")).values():
+        for item, is_step in [(job, False)] + [(step, True) for step in as_list(as_dict(job).get("steps"))]:
+            uses = as_dict(item).get("uses")
+            if isinstance(uses, str):
+                yield name, uses.strip(), item.get("with") or {}, is_step
+
+
+def engine_inputs(root, tree, repo=""):
+    """某個版本的流程檔，實際把什麼 pr_dir 與 config_path 交給四關引擎。
+
+    看那個版本裡每一份流程檔，不看這次是哪一份觸發的，所以改名、換一份來觸發都躲不掉。
+    從呼叫引擎的地方往外找：值是 inputs 轉來的，就去看呼叫這一份的外層流程寫什麼。repo 是這個專案的 owner/name。
+    回傳：tops（啟用了哪些每張一個資料夾的位置，例如 changes/）、config_path（所有的值）、files（一路經過的流程檔）、
+    doubts（看不出 pr_dir 的地方與原因）、guess（讀不懂的檔，與用文字比對找到的 changes/）。
     """
     texts = {name: git(root, "cat-file", "blob", blob).decode("utf-8", "replace") for name, (mode, blob) in tree.items()
              if name.startswith(WORKFLOWS) and name.endswith((".yml", ".yaml")) and mode.startswith("100")}
+    docs, broken, files, doubts, seen = {}, {}, set(), [], {}
+    for name, text in sorted(texts.items()):
+        try:
+            docs[name] = read_yaml(text)
+        except YamlError as error:
+            broken[name] = str(error)
+    calls = [call for name, doc in docs.items() for call in calls_in(name, doc)]
+
+    def doubt(name, why):
+        if {"file": name, "why": why} not in doubts:
+            doubts.append({"file": name, "why": why})
+
+    def local_name(uses):
+        """呼叫的是這個專案自己的流程檔時，回傳檔名。"""
+        path = re.sub(r"^[.$]/", "", uses)
+        if path == uses and "@" in uses:
+            owner, path = "/".join(uses.split("/")[:2]), "/".join(uses.split("@")[0].split("/")[2:])
+            if repo and owner.casefold() != repo.casefold():
+                return None
+        return path if path in texts else None
+
+    def default_of(name, key):
+        trigger = as_dict(as_dict(docs.get(name)).get("on")).get("workflow_call")
+        for item in look_up(as_dict(as_dict(trigger).get("inputs")), key):
+            return as_dict(item).get("default")
+
+    def passed_in(name, key):
+        """外層流程交給這一份流程檔的輸入；一層一層往外找，互相呼叫也不會繞圈。"""
+        if (name, key) not in seen:
+            seen[name, key] = found = set()
+            for caller, uses, given, is_step in calls:
+                if not is_step and local_name(uses) == name:
+                    files.add(caller)
+                    found |= values(caller, given, key, default_of(name, key))
+        return seen[name, key]
+
+    def values(name, given, key, default):
+        if not isinstance(given, dict):
+            doubt(name, "`with` 不是直接列出來的設定")
+            return set()
+        found = set()
+        for value in look_up(given, key) or [default or ""]:
+            text = value.strip() if isinstance(value, str) else ""
+            forwarded, quoted = FORWARDED.fullmatch(text), QUOTED_VALUE.fullmatch(text)
+            if forwarded:
+                found |= passed_in(name, (forwarded.group(1) or forwarded.group(2)).casefold())
+            elif quoted:
+                found.add(quoted.group(1).replace("''", "'").strip())
+            elif "${{" in text:
+                doubt(name, "`%s` 寫成 %s，要到執行時才知道是什麼" % (key, show(text, 200)))
+            else:
+                found.add(text)
+        return found - {""}
+
+    def engine_gets(key):
+        """每一個真正呼叫引擎的地方，這個輸入最後是什麼值。"""
+        found = set()
+        for name, uses, given, is_step in calls:
+            if (ENGINE_STEP if is_step else ENGINE_JOB).fullmatch(uses):
+                files.add(name)
+                own = None if is_step else local_name(uses)
+                # 專案把共用流程複製成自己的一份時，沒寫的輸入要看那一份的預設值。
+                found |= values(name, given, key, default_of(own, key) if own in docs else None if is_step else ENGINE_DEFAULTS[key])
+        return found
+
+    config_path = engine_gets("config_path")
+    doubts.clear()  # 只回報 pr_dir 為什麼看不出來
+    pr_dir = engine_gets("pr_dir")
+    for name, uses, given, is_step in calls:
+        passed = [v for v in look_up(as_dict(given), "pr_dir") if isinstance(v, str)]
+        if any(map(own_folder_top, passed)) and not local_name(uses) and not (ENGINE_STEP if is_step else ENGINE_JOB).fullmatch(uses):
+            doubt(name, "`pr_dir` 是交給 %s，那不是四關引擎本身，看不出它會怎麼用" % show(uses, 200))
+    guess = guess_from_text(texts, broken)
+    for name, line in broken.items():
+        if ENGINE_WORKFLOW in texts[name] or name in guess:
+            doubt(name, "%s讀不懂" % line)
+    return {"tops": {own_folder_top(v) for v in pr_dir} - {None}, "config_path": config_path, "files": files,
+            "doubts": doubts, "guess": guess}
+
+
+def guess_from_text(texts, broken):
+    """讀不懂的流程檔只能比對文字：{檔名: 裡面像 pr_dir: changes/* 的值}。只看和四關有關的檔。"""
     related, size = {n for n, text in texts.items() if ENGINE_WORKFLOW in text}, -1
     while len(related) != size:  # 外層流程可以一層一層轉呼叫，設定可能寫在最外層
         size = len(related)
         related |= {n for n, text in texts.items() if any(r in text for r in related)}
-    lines = [re.sub(r"(?:^|\s)#.*", "", line) for name in related for line in texts[name].splitlines()]
-    return {next(g for g in m.groups() if g is not None).strip() for line in lines for m in re.finditer(SETTING_LINE % key, line)}
-
-
-def own_folder_tops(root, tree):
-    """某個版本的流程檔寫了哪些「每張改動用自己的資料夾」：{changes/}。"""
-    return {top for top in map(own_folder_top, workflow_values(root, tree, "pr_dir")) if top}
+    found = {}
+    for name in related & set(broken):
+        lines = [re.sub(r"(?:^|\s)#.*", "", line) for line in texts[name].splitlines()]
+        matches = [m for line in lines for m in re.finditer(SETTING_LINE, line)]
+        tops = {own_folder_top(next(g for g in m.groups() if g is not None)) for m in matches} - {None}
+        if tops:
+            found[name] = tops
+    return found
 
 
 def child(top, path):
@@ -183,9 +293,17 @@ def change_folders(tree, head_tree, top, kept, used):
     }
 
 
-def find_folders(root, tree, head_tree, asked, kept, used):
-    """決定這次照哪一個規則找交件檔，回傳 (實際的 pr_dir, change_folders 的資料)；沒有啟用時資料是 None。"""
-    target, now, mine = own_folder_tops(root, tree), own_folder_tops(root, head_tree), own_folder_top(asked)
+def find_folders(tree, head_tree, before, after, asked, kept, used):
+    """決定這次照哪一個規則找交件檔，回傳 (實際的 pr_dir, change_folders 的資料)；沒有啟用時資料是 None。
+
+    before、after 是目標分支與這張改動的 engine_inputs；asked 是這次流程實際傳進來的 pr_dir。
+    """
+    target, now, mine = before["tops"], after["tops"], own_folder_top(asked)
+    edited = any(tree.get(n) != head_tree.get(n) for n in set(tree) | set(head_tree) if n.startswith(WORKFLOWS))
+    # 目標分支有一份流程檔讀不懂：這張沒動它，它就照舊執行，asked 仍是可信的答案；
+    # 這張改了它，asked 就不能當證據，寧可先當成已啟用，免得舊紀錄失去保護。
+    unsure = {n: tops - target for n, tops in before["guess"].items() if tree.get(n) != head_tree.get(n) and tops - target}
+    target = target.union(*unsure.values())
     if not target and not mine:
         return asked, None
     # 目標分支已經啟用，就照目標分支；這張改掉的要等合併後才生效。
@@ -196,19 +314,20 @@ def find_folders(root, tree, head_tree, asked, kept, used):
         for key in ("old_touched", "old_removed", "old"):
             data[key] += more[key]
     overridden, readable = bool(target and asked and mine not in target), mine is None or mine in now
-    after = [t + "*" for t in sorted(now)] if now and now != target else [asked]
-    old, edited = data.pop("old"), any(tree.get(n) != head_tree.get(n) for n in set(tree) | set(head_tree) if n.startswith(WORKFLOWS))
-    data.update(overridden=overridden, readable=readable,
-                rule_change=[[t + "*" for t in sorted(target)], after]
+    after_rule = [t + "*" for t in sorted(now)] if now and now != target else [asked]
+    old = data.pop("old")
+    data.update(overridden=overridden, readable=readable, doubts=[] if readable else after["doubts"],
+                guessed=[d for d in before["doubts"] if d["file"] in unsure],
+                rule_change=[[t + "*" for t in sorted(target)], after_rule]
                 if readable and edited and (overridden or now != target) else None,
                 # 合併後目標分支不再寫著原本的位置，那裡的舊紀錄就沒有規則保護了。
                 unprotected=sum(n.startswith(tuple(target - now)) for n in old))
     return top + "*", data
 
 
-def gate_workflows(root, base, caller):
-    """列出決定「怎麼檢查」的流程檔：這次觸發檢查的那一份，加上兩個版本裡提到四關流程的檔案。"""
-    found = set()
+def gate_workflows(root, base, caller, found=()):
+    """列出決定「怎麼檢查」的流程檔：這次觸發檢查的那一份，加上兩個版本裡提到四關流程的檔案，再加上 found。"""
+    found = set(found)
     match = re.match(r"[^/]+/[^/]+/(\.github/workflows/.+?)@refs/", caller or "")
     if match:
         found.add(match.group(1))
@@ -234,19 +353,21 @@ def collect(root, base, config_path, caller=None, pr_dir=""):
                     if isinstance(c, dict) and isinstance(c.get("error_history_path"), str)}
 
         kept, moved = history_paths(target, previous), []
-        if own_folder_tops(root, tree):
+        project = "/".join((caller or "").split("/")[:2])
+        before, after = (engine_inputs(root, version, project) for version in (tree, head_tree))
+        if before["tops"]:
             # config_path 也寫在流程檔裡，換一個檔就能讓過去的錯誤次數不見；原本那一份設定的歷史照算。
-            written = {posixpath.normpath(v) for v in workflow_values(root, tree, "config_path")} or {DEFAULT_CONFIG}
+            written = {posixpath.normpath(v) for v in before["config_path"]}
             if posixpath.normpath(config_path) not in written:
                 moved = sorted(p for p in written if p in tree)
                 kept |= history_paths(*(read_json(root, tree, p) for p in moved))
         paths = kept | history_paths(read_json(root, head_tree, config_path))
         histories = [read_history(root, tree, path) for path in sorted(paths)]
-        actual, folders = find_folders(root, tree, head_tree, pr_dir, *(
+        actual, folders = find_folders(tree, head_tree, before, after, pr_dir, *(
             {posixpath.normpath(p) + ("/" if p.endswith("/") else "") for p in group} for group in (kept, paths)))
         return {"status": "ok", "target": target, "previous": previous, "error_histories": histories,
                 "pr_dir": actual, "change_folders": folders, "config_moved": moved,
-                "gate_workflows": gate_workflows(root, base, caller),
+                "gate_workflows": gate_workflows(root, base, caller, before["files"] | after["files"] if folders else ()),
                 "links": sorted(links_in(tree) | links_in(head_tree))}
     except ReadError as error:
         return {"status": "error", "reason": str(error), "pr_dir": pr_dir}

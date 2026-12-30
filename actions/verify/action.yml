@@ -75,7 +75,7 @@ runs:
           fi
         elif [ "$GITHUB_EVENT_NAME" = "merge_group" ]; then
           PR_DIR="$(python3 -I "$ACTION_PATH/../../engine/fetch_base_config.py" --repo-root "$REPO_ROOT" --base "HEAD^1" \
-            --config="$CONFIG_PATH" --pr-dir="$PR_DIR" --merge-queue --out "$base_json")"
+            --config="$CONFIG_PATH" --caller-workflow="$GITHUB_WORKFLOW_REF" --pr-dir="$PR_DIR" --merge-queue --out "$base_json")"
         else
           # 沒有目標分支就無法確認分級；不擋的話，把觸發條件改成 push 就能拿到綠燈。
           echo '{"status": "not_pull_request"}' > "$base_json"
