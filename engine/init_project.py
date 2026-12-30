@@ -40,7 +40,7 @@ jobs:
     uses: @REPO@/.github/workflows/four-gates-check.yml@@SHA@
     with:
       engine_ref: @SHA@
-      # 每張改動用自己的資料夾，同時開多張才不會互相衝突。
+      # 交件位置由目標分支的 project-gate.json 決定。
       pr_dir: changes/current
 
   regression-tests:

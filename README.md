@@ -66,7 +66,7 @@ jobs:
 
 `project-gate.json` 可用欄位：
 
-- `per_change_folders`：設為 JSON `true` 啟用每張改動各用 `changes/<代號>/`；`false` 或沒有這個欄位則沿用舊做法
+- `per_change_folders`：設為 JSON `true` 啟用每張改動各用 `changes/<代號>/`；`false`、`null` 或沒有這個欄位則沿用舊做法
 - `knowledge_dir`：引用的知識檔必須在這個資料夾內
 - `must_cite`：大改動一定要引用的知識檔
 - `major_only_paths`：動到這些路徑就不能走小改動；把檔案改名搬走也算動到
@@ -93,7 +93,8 @@ changes/
 | META-14 | 沒有新的交件資料夾、有兩個以上、還放在共用的舊位置、名稱不能用或已經用過、和既有名稱只差大小寫（Mac 和 Windows 上會互相蓋掉）、裡面有連結檔 |
 | META-15 | 動到別張已經合併的紀錄：改內容、加檔、刪掉、改名、搬走，或把錯誤歷史的設定指到那裡 |
 | META-16 | 資料夾名稱和 `change_id` 不同，例如把別張的資料夾複製過來用 |
-**怎樣才算啟用：** 只看目標分支使用中的 `project-gate.json` 的 `per_change_folders`，必須是 JSON 布林值 `true`。缺少欄位或為 `false` 即未啟用，沿用原本的判定。型別錯誤會擋下。
+
+**怎樣才算啟用：** 只看目標分支使用中的 `project-gate.json` 的 `per_change_folders`，必須是 JSON 布林值 `true`。缺少欄位、為 `null` 或 `false` 即未啟用，沿用原本的判定。型別錯誤會擋下。
 
 **這個規則以目標分支為準。** 這張改動自己開啟或關閉設定，合併後才生效，報告會點名。啟用時不管流程傳入什麼 `pr_dir`，都照 `changes/*` 檢查；流程可繼續寫 `changes/current`，啟用後會自動改用 `changes/*`。
 
@@ -111,7 +112,7 @@ changes/
 
 1. `gates.yml` 換成新的 SHA，並保持原有 `pr_dir`；這張的交件仍放在原位置。
 2. 在 `project-gate.json` 加上 `"per_change_folders": true`。合併後才啟用；後續交件放在 `changes/<代號>/`。流程的 `pr_dir` 保持原位置即可。
-3. 錯誤歷史要一起換的話，新增資料夾 `changes/error-history/`，把原本的歷史檔搬進去（例如 `before.json`，內容不用改），再把 `error_history_path` 改成 `changes/error-history/`；`major_only_paths` 有列舊檔名的也要改。過去的次數不會歸零。
+3. 錯誤歷史要一起換的話，新增資料夾 `changes/error-history/`，把原本的歷史檔搬進去（例如 `before.json`，內容不用改），再把 `error_history_path` 改成 `changes/error-history/`；`major_only_paths` 有列舊檔名的也要改。過去的次數不會歸零。舊範本的 `tests/test_smoke.py` 若用 `is_file()` 檢查歷史路徑，請改成 `exists()`，讓資料夾也能通過。
 
    > **忘了搬舊檔，過去的錯誤次數就會歸零：** 這一張仍照舊的次數檢查，所以可能是綠燈，合併後再犯同樣的錯就不會擋。報告的「檢查標準有變動」會寫出哪些錯誤歸零，核准前請看這一段。
 4. 換過去之前就開著的 PR，要把交件檔從 `changes/current/` 搬到自己的資料夾一次。
@@ -230,6 +231,8 @@ python3 engine/verify_gates.py --repo-root <專案> --pr-dir <專案>/changes/cu
 每張一個資料夾的專案，`fetch_base_config.py` 加上 `--pr-dir 'changes/*'`，`verify_gates.py` 改成 `--pr-dir '<專案>/changes/*'`，結果才會和 PR 上一樣。
 
 ## 已知限制
+
+未啟用時的少見寫法仍可能與 main 判定不同：檔案型歷史路徑以 `/` 結尾，或 `pr_dir` 末尾帶換行。
 
 - 只能核對檔案宣告的模型名稱，無法證明實際是哪個模型執行。
 - CEO 核准、盲審原文、有沒有碰到 CEO 風險等內容，只能檢查有沒有填、格式對不對，無法判斷真假。綠燈不能取代人的確認。

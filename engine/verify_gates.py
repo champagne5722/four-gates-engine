@@ -474,7 +474,7 @@ def check_folder(report, base_data, top, head_branch=None):
     elif name is None:
         problem, fix = "資料夾名稱 %s 不能用" % show(added[0]), "換一個名稱。" + naming
     if problem and folders.get("overridden"):
-        fix = "流程檔傳來的 `pr_dir` 和目標分支設定不同；這次仍照 `changes/*`。\n" + fix
+        fix = "目標分支已啟用每張自己的資料夾，這次照 `changes/*` 檢查；流程保留原位置也可以。\n" + fix
     report.check("META", "META-14", problem is None, "找到這張改動自己的資料夾 `%s`" % name, problem, "", fix, where)
     fix = ["把這些資料夾還原成 `%s` 分支上的樣子，照順序執行：%s。不會下指令就把這一段交給幫你改檔的 AI"
            % (base_branch(base_data), restore_commands(base_data, old, head_branch)),
@@ -616,7 +616,7 @@ def check_markers(report, gate, rule_id, artifacts):
 
 def settings_problem(config):
     """設定的型別不對時，以前會被默默當成沒設定；現在要說出來。回傳 (哪一格, 問題)，沒問題是 None。"""
-    if "per_change_folders" in config and not isinstance(config["per_change_folders"], bool):
+    if config.get("per_change_folders") is not None and not isinstance(config["per_change_folders"], bool):
         return "per_change_folders", "`per_change_folders` 必須是 true 或 false"
     for key in ("major_only_paths", "must_cite"):
         value = config.get(key)

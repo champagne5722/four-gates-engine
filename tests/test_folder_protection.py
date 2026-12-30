@@ -77,6 +77,28 @@ class ConfigRuleTests(RuleCase):
         self.assertIn("per_change_folders", self.standard_changes())
         self.assertIn("合併後", self.standard_changes())
 
+    def test_moving_config_keeps_target_protection(self):
+        self.fill("a-1", "major")
+        self.git("mv", "project-gate.json", "gate.json")
+        self.assert_only(self.check(config_path="gate.json"))
+        self.assertNotIn("per_change_folders", self.standard_changes())
+        self.put("changes/old-1/note.txt", "changed")
+        self.assert_only(self.check(config_path="gate.json"), "META-15")
+
+    def test_history_cannot_absorb_old_record(self):
+        self.fill("a-1", "major")
+        self.put("project-gate.json", dict(self.config, error_history_path="changes/old-1/" + GATE4))
+        self.assert_only(self.check(), "META-15")
+
+    def test_disabling_reports_unprotected_count(self):
+        self.fill("a-1", "major")
+        self.put("project-gate.json", dict(self.config, per_change_folders=False))
+        self.assert_only(self.check())
+        self.assertIn("2 份舊紀錄將不再受保護", self.standard_changes())
+
+    def test_null_setting_is_unset(self):
+        self.assertIsNone(vg.settings_problem({"per_change_folders": None}))
+
     def test_invalid_setting_is_rejected(self):
         self.fill("a-1", "major")
         self.put("project-gate.json", dict(self.config, per_change_folders="true"))

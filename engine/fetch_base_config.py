@@ -183,7 +183,7 @@ def collect(root, base, config_path, caller=None, pr_dir=""):
         head = read_json(root, head_tree, config_path)
         paths = kept | history_paths(head)
         histories = [read_history(root, tree, path) for path in sorted(paths)]
-        before = as_dict(target.get("data")).get("per_change_folders") is True
+        before = as_dict((previous if target["state"] == "missing" else target).get("data")).get("per_change_folders") is True
         after = as_dict(head.get("data")).get("per_change_folders") is True
         folders = None
         actual = pr_dir
