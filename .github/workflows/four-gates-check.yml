@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       pr_dir:
-        description: 交件資料夾；寫成 changes/* 代表每張改動用自己的資料夾，同時開多張才不會衝突
+        description: 未啟用每張資料夾時的交件位置；啟用與否由目標分支的專案設定決定
         type: string
         default: changes/current
       config_path:

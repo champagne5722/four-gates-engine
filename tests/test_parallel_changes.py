@@ -100,7 +100,7 @@ class OldLayoutConflictTests(TwoChangesCase):
 class OwnFolderCase(TwoChangesCase):
     """每張改動用自己的資料夾；目標分支上已經有一張合併過的大改動 old-1。"""
     pr_dir = "changes/*"
-    config = dict(flow.CONFIG, error_history_path="changes/error-history/")
+    config = dict(flow.CONFIG, error_history_path="changes/error-history/", per_change_folders=True)
     OLD = "changes/old-1/"
 
     def prepare(self):
@@ -318,7 +318,7 @@ class BypassTests(OwnFolderCase):
     def test_folder_list_must_be_available(self):
         self.fill("a-1")
         cards = ["changes/a-1/change-meta.json", "changes/a-1/short-card.json"]
-        good = {"status": "ok", "target": {"state": "ok", "data": {}}, "previous": {"state": "missing"}}
+        good = {"status": "ok", "target": {"state": "ok", "data": {"per_change_folders": True}}, "previous": {"state": "missing"}}
         for data in (None, good, dict(good, change_folders=[]), dict(good, change_folders={}),
                      dict(good, change_folders={"added": "a-1"}), dict(good, change_folders={"added": ["../a-1"]})):
             with self.subTest(data=data):
@@ -330,7 +330,6 @@ class BypassTests(OwnFolderCase):
         self.commit("a")
         for pattern in ("*", "*/*", "../changes/*", "/changes/*", "changes/**", "changes/a-*"):
             with self.subTest(pattern=pattern):
-                self.assertIsNone(fetch_base_config.own_folder_top(pattern))
                 # 目標分支已經啟用，寫成看不懂的樣子也不會變成沒有啟用
                 data = fetch_base_config.collect(self.repo, "HEAD^1", "project-gate.json", pr_dir=pattern)
                 self.assertEqual((data["pr_dir"], data["change_folders"]["overridden"]), ("changes/*", True))
@@ -399,12 +398,11 @@ class MovingInTests(TwoChangesCase):
         self.put(flow.WORKFLOW, flow.GATES + "    with:\n      pr_dir: changes/*\n")
         (self.repo / "changes/error-history").mkdir()
         self.git("mv", "changes/error-history.json", "changes/error-history/before.json")
-        self.pr_dir = "changes/*"
-        self.fill("switch-1", "major")
-        self.put("project-gate.json", dict(flow.CONFIG, error_history_path="changes/error-history/"))
+        self.fill("current", "major", "switch-1")
+        self.put("project-gate.json", dict(flow.CONFIG, error_history_path="changes/error-history/", per_change_folders=True))
         self.assert_only(self.check())
         # 過去的次數沒有歸零
-        self.put("changes/switch-1/" + vg.GATE_FILES["GATE4"], {
+        self.put("changes/current/" + vg.GATE_FILES["GATE4"], {
             "change_id": "switch-1", "no_errors_confirmed": False, "errors": [dict(FIELDS, id="E-1")]})
         self.assert_only(self.check(), "G4-03")
         self.assertIn("歷史累計 1 次 + 本次 1 次 = 共 2 次", self.report)

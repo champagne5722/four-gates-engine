@@ -5,7 +5,7 @@ inputs:
     description: 被檢查的 repo 路徑
     required: true
   pr_dir:
-    description: 交件資料夾（相對於 repo_root）；寫成 changes/* 代表每張改動用自己的資料夾
+    description: 未啟用每張資料夾時的交件位置（相對於 repo_root）；啟用與否由目標分支的專案設定決定
     required: true
   config_path:
     description: 專案設定檔（相對於 repo_root）

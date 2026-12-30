@@ -44,210 +44,48 @@ class RuleCase(parallel.OwnFolderCase):
         self.assertEqual(self.merge(self.head), [])
 
 
-class WorkflowEditTests(RuleCase):
-    """必改 1：改流程檔。"""
+class FirstEnabledChangeTests(parallel.TwoChangesCase):
+    config = dict(flow.CONFIG, per_change_folders=True)
+    pr_dir = "changes/current"
 
-    def assert_named(self, before="`changes/*`", after=None):
-        self.assertIn("pr_dir", self.standard_changes())
-        self.assertIn(before, self.standard_changes())
-        if after:
-            self.assertIn(after, self.standard_changes())
-
-    def test_a_reuse_a_passed_folder_and_delete_history(self):
-        self.wire("changes/old-1")
-        for name in vg.SHEET_FILES["major"]:
-            path = self.repo / "changes/old-1" / name
-            path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
-        shutil.rmtree(str(self.repo / "changes/old-2"))
-        self.put("src/loan.py", "days = 99\n")
-        self.assert_only(self.check(), "META-14", "META-15")
-        self.assertIn("`changes/old-1/`、`changes/old-2/`", self.report)
-        self.assert_named(after="`changes/old-1`")
-
-    def test_b_drop_the_setting_and_delete_history(self):
-        self.wire(None)
-        self.fill("current", "major")
-        for name in ("old-1", "old-2"):
-            shutil.rmtree(str(self.repo / "changes" / name))
-        self.assert_only(self.check(), "META-14", "META-15")
-        self.assert_named(after="`changes/current`")
-
-    def test_c_point_somewhere_else_and_delete_history(self):
-        self.wire("other/*")
-        self.fill("a-1", "major")
-        (self.repo / "other").mkdir()
-        (self.repo / "changes/a-1").rename(self.repo / "other/a-1")
-        for name in ("old-1", "old-2"):
-            shutil.rmtree(str(self.repo / "changes" / name))
-        self.assert_only(self.check(), "META-14", "META-15")
-        self.assert_named(after="`other/*`")
-
-    def test_history_is_protected_even_with_a_proper_folder(self):
-        """交件檔放對位置，但順手改流程檔、刪舊紀錄。"""
-        for pr_dir in (None, "other/*", "changes/a-1", "Changes/*", "changes/**", "../changes/*"):
-            with self.subTest(pr_dir=pr_dir):
-                self.start("feat/a")
-                self.wire(pr_dir)
-                self.fill("a-1", "major")
-                shutil.rmtree(str(self.repo / "changes/old-2"))
-                self.assert_only(self.check(), "META-15")
-                self.assert_named()
-
-    def test_renamed_workflow_file(self):
-        self.git("mv", flow.WORKFLOW, ".github/workflows/checks.yml")
-        self.wire(None, ".github/workflows/checks.yml")
-        self.fill("current", "major")
-        shutil.rmtree(str(self.repo / "changes/old-1"))
-        self.assert_only(self.check(caller=".github/workflows/checks.yml"), "META-14", "META-15")
-        self.assert_named()
-
-    def test_another_workflow_file(self):
-        other = ".github/workflows/other.yml"
-        for keep in (True, False):
-            with self.subTest(keep=keep):
-                self.start("feat/a")
-                self.wire(None, other)
-                if not keep:
-                    (self.repo / flow.WORKFLOW).unlink()
-                self.fill("current", "major")
-                shutil.rmtree(str(self.repo / "changes/old-1"))
-                self.assert_only(self.check(caller=other), "META-14", "META-15")
-                self.assert_named()
-
-    def test_setting_written_in_an_outer_workflow(self):
-        """外層流程寫 pr_dir，再轉給中間那一份；中間那一份才呼叫四關。"""
-        inner = flow.GATES.replace("  pull_request:\n    branches: [main]", "  workflow_call:") \
-            + "    with:\n      pr_dir: ${{ inputs.pr_dir }}\n"
-        outer = "on: pull_request\njobs:\n  a:\n    uses: ./.github/workflows/inner.yml\n    with:\n      pr_dir: %s\n"
-        self.git("checkout", "-q", "main")
-        self.put(".github/workflows/inner.yml", inner)
-        self.put(flow.WORKFLOW, outer % "changes/*")
-        self.commit("nested")
+    def test_first_folder_after_enabling(self):
         self.start("feat/a")
-        self.fill("a-1", "major")
+        self.fill("first-1")
         self.assert_only(self.check())
-        self.put(flow.WORKFLOW, outer % "changes/current")
-        self.pr_dir = "changes/current"
-        shutil.rmtree(str(self.repo / "changes/old-1"))
-        self.assert_only(self.check(), "META-15")
-        self.assert_named()
 
-    def test_every_way_of_writing_it_is_understood(self):
-        for line in ("pr_dir: 'changes/*'", 'pr_dir: "changes/*"  # 說明', "'pr_dir' : changes/*", "pr_dir: changes/*/",
-                     "{engine_ref: x, pr_dir: changes/*}", "pr_dir: >-\n        changes/*"):
-            with self.subTest(line=line):
-                self.git("checkout", "-q", "main")
-                self.put(flow.WORKFLOW, flow.GATES + ("    with: %s\n" if line[0] == "{" else "    with:\n      %s\n") % line)
-                self.commit("spelling")
-                self.start("feat/a")
-                self.wire(None)
-                self.fill("a-1", "major")
-                shutil.rmtree(str(self.repo / "changes/old-1"))
-                self.assert_only(self.check(), "META-15")
 
-    def test_unreadable_way_of_writing_it_cannot_be_merged(self):
-        """目標分支上的寫法讀不出來，下一張就保護不到；所以在進目標分支之前就要擋。"""
-        for text in ("      pr_dir: ${{ vars.PR_DIR }}\n", "      pr_dir: ${{ inputs.dir || 'changes/*' }}\n", "      # pr_dir: changes/*\n"):
-            with self.subTest(text=text):
-                self.start("feat/a")
-                self.wire("changes/*", text=flow.GATES + "    with:\n" + text)
-                self.fill("a-1", "major")
-                self.assert_only(self.check(), "META-17")
-                self.assertIn("pr_dir: changes/*", self.report)
-
-    def test_other_settings_file_does_not_reset_past_errors(self):
-        """config_path 指到目標分支上另一個格式正確的 JSON：過去的錯誤次數照算，而且要點名。"""
-        old = "changes/old-1/" + vg.META_FILE
-        self.fill("a-1", "major")
-        self.error("a-1", "E-1")
-        self.assert_only(self.check(), "G4-03")
-        self.put(flow.WORKFLOW, flow.GATES + "    with:\n      pr_dir: changes/*\n      config_path: %s\n" % old)
-        self.assert_only(self.check(config_path=old), "G4-03")
-        self.assertIn("`config_path`", self.standard_changes())
-        self.assertIn("`project-gate.json`", self.standard_changes())
-
-    def test_second_workflow_keeps_the_protection(self):
-        """原本的流程檔沒動，只多一份別的寫法：要點名，但不可以誤說舊紀錄會失去保護。"""
-        self.wire("other/*", ".github/workflows/other.yml")
-        self.fill("a-1", "major")
-        self.assert_only(self.check(caller=".github/workflows/other.yml"))
-        self.assert_named(after="`other/*`")
-        self.assertNotIn("不再受保護", self.report)
-
-    def test_changing_the_rule_is_allowed_from_the_next_change_on(self):
-        self.wire("other/*")
-        self.fill("a-1", "major")
+class ConfigRuleTests(RuleCase):
+    def test_first_and_second_change(self):
+        self.fill("a-1")
         self.assert_only(self.check())
-        self.assertIn("### 檢查標準有變動", self.report)
-        self.assert_named(after="`other/*`")
-        self.assertIn("2 份舊紀錄就不再受保護", self.standard_changes())
-        self.assert_only(self.check(event="merge_group"))
         self.land()
         self.start("feat/b")
-        self.fill("b-1", "minor")
-        self.assert_only(self.check(), "META-14")
-        (self.repo / "other").mkdir()
-        (self.repo / "changes/b-1").rename(self.repo / "other/b-1")
+        self.fill("b-1")
         self.assert_only(self.check())
 
-    def test_turning_it_on_is_named_too(self):
-        self.git("checkout", "-q", "main")
-        self.wire(None)
-        self.commit("off")
-        self.start("feat/a")
-        self.wire("changes/*")
-        self.fill("a-1", "major")
-        self.assert_only(self.check())
-        self.assertIn("`changes/*`", self.standard_changes())
-
-    def test_untouched_rule_is_not_mentioned(self):
-        self.fill("a-1", "major")
-        self.assert_only(self.check())
-        self.assertNotIn("檢查標準有變動", self.report)
-
-    def test_issue_is_read_from_the_folder_of_the_target_rule(self):
-        self.wire("other/*")
-        self.fill("a-1", "major")
-        with mock.patch.object(flow, "ISSUE_BODY", "不完整"):
-            self.assert_only(self.check(), "META-10")
-
-    def test_reverting_the_switch_itself(self):
-        self.git("checkout", "-q", "main")
-        self.wire(None)
-        self.commit("off")
-        self.start("feat/a")
-        self.wire("changes/*")
-        self.fill("a-1", "major")
-        self.land()
-        self.start("feat/b")
-        self.git("revert", "--no-edit", "-m", "1", "main")
-        self.pr_dir = "changes/current"
-        self.assert_only(self.check(), "META-14", "META-15")
-
-    def test_history_setting_cannot_turn_a_record_into_a_history_file(self):
-        """把錯誤歷史指到舊紀錄：合併後那個資料夾就會被當成錯誤歷史，不再受保護。"""
-        self.fill("a-1", "major")
-        self.put("project-gate.json", dict(self.config, error_history_path="changes/old-1/" + GATE4))
+    def test_changing_old_folder_is_blocked(self):
+        self.fill("a-1")
+        self.put("changes/old-1/note.txt", "changed")
         self.assert_only(self.check(), "META-15")
 
+    def test_disabling_in_this_change_does_not_disable_protection(self):
+        self.put("project-gate.json", dict(self.config, per_change_folders=False))
+        self.pr_dir = "changes/current"
+        self.fill("a-1", "major")
+        self.put("changes/old-1/note.txt", "changed")
+        self.assert_only(self.check(), "META-15")
+        self.assertIn("per_change_folders", self.standard_changes())
+        self.assertIn("合併後", self.standard_changes())
 
-class NotEnabledTests(RuleCase):
-    """目標分支沒有啟用：就算有很像的字，也完全照舊。"""
+    def test_invalid_setting_is_rejected(self):
+        self.fill("a-1", "major")
+        self.put("project-gate.json", dict(self.config, per_change_folders="true"))
+        self.assert_only(self.check(), "META-00")
 
-    def test_mentions_that_do_not_enable_it(self):
-        for text in (flow.GATES + "    with:\n      # pr_dir: changes/*\n      config_path: project-gate.json\n",
-                     flow.GATES + "    with:\n      pr_dir: changes/current # 不是 changes/*\n"):
-            with self.subTest(text=text):
-                self.git("checkout", "-q", "main")
-                self.wire(None, text=text)
-                self.put(".github/workflows/unrelated.yml", "jobs:\n  a:\n    with:\n      pr_dir: changes/*\n")
-                self.commit("not enabled")
-                self.start("feat/a")
-                self.fill("current", "major")
-                shutil.rmtree(str(self.repo / "changes/old-1"), ignore_errors=True)
-                self.assert_only(self.check())
-                self.assertNotIn("pr_dir", self.report)
-                self.git("checkout", "-q", "-f", "main")
+    def test_mismatched_input_uses_target_config(self):
+        self.pr_dir = "changes/current"
+        self.fill("a-1")
+        self.assert_only(self.check())
 
 
 class ReservedNameTests(RuleCase):
@@ -442,16 +280,15 @@ class ForgottenHistoryTests(RuleCase):
         self.fill("current", "major", "last-one")
 
     def switch(self, move):
-        self.wire("changes/*")
-        self.put("project-gate.json", dict(flow.CONFIG, error_history_path="changes/error-history/"))
+        self.wire(None)
+        self.put("project-gate.json", dict(flow.CONFIG, error_history_path="changes/error-history/", per_change_folders=True))
         self.put("changes/error-history/README.md", "一筆一檔")
         if move:
             self.git("mv", "changes/error-history.json", "changes/error-history/before.json")
-        self.fill("switch-1", "major")
+        self.fill("current", "major", "switch-1")
         self.assert_only(self.check())
 
     def test_reset_is_shown_where_the_approver_looks(self):
-        self.pr_dir = "changes/*"
         self.switch(move=False)
         self.assertIn("`e-1`", self.standard_changes())
         self.assertIn("歸零", self.standard_changes())

@@ -427,20 +427,6 @@ def restore_commands(base_data, folders, head_branch):
         "git restore --source=origin/%s --staged --worktree -- %s" % (branch, where), "git commit -m 還原舊紀錄", "git push"])
 
 
-def reading_doubts(folders, key):
-    """流程檔裡看不出設定的地方：(講給人看的一句話, 檔名清單)。"""
-    items = [as_dict(i) for i in as_list(folders.get(key))]
-    items = [i for i in items if is_text(i.get("file")) and is_text(i.get("why"))][:8]
-    return "；".join("%s 的%s" % (show(i["file"], 200), i["why"]) for i in items), [i["file"] for i in items]
-
-
-def guessed_note(folders, top):
-    """目標分支的流程檔讀不懂，只能先當成已啟用時，要講清楚這是推測。"""
-    text = reading_doubts(folders, "guessed")[0]
-    return ("目標分支的流程檔看不出有沒有啟用「每張改動用自己的資料夾」：%s。這張又改了那一份，所以先當成已啟用，"
-            "照 `%s/*` 檢查，免得舊紀錄失去保護；合併後就以改好的流程檔為準" % (text, top)) if text else ""
-
-
 def check_folder(report, base_data, top, head_branch=None):
     """每張改動用自己的資料夾：找出是哪一個，並確認沒有動到別張的紀錄。回傳名稱，找不到回傳 None。"""
     folders = as_dict(base_data).get("change_folders")
@@ -487,18 +473,12 @@ def check_folder(report, base_data, top, head_branch=None):
         problem, fix = "資料夾裡有連結檔，實際內容放在別的地方，之後可能被改掉", "改成一般檔案，把內容直接放在這個資料夾裡"
     elif name is None:
         problem, fix = "資料夾名稱 %s 不能用" % show(added[0]), "換一個名稱。" + naming
-    guessed = guessed_note(folders, top)
-    if problem and guessed:
-        problem = problem.replace("這個專案已經改成", "這次先當成已經改成")
-        fix = "%s。\n%s" % (guessed, fix)
-    elif problem and folders.get("overridden"):
-        fix = "流程檔傳來的 `pr_dir` 和目標分支的規則不同；要改規則得等合併後才生效，這次仍照目標分支的 `%s/*`。\n%s" % (top, fix)
+    if problem and folders.get("overridden"):
+        fix = "流程檔傳來的 `pr_dir` 和目標分支設定不同；這次仍照 `changes/*`。\n" + fix
     report.check("META", "META-14", problem is None, "找到這張改動自己的資料夾 `%s`" % name, problem, "", fix, where)
     fix = ["把這些資料夾還原成 `%s` 分支上的樣子，照順序執行：%s。不會下指令就把這一段交給幫你改檔的 AI"
            % (base_branch(base_data), restore_commands(base_data, old, head_branch)),
            "這張自己的內容，放在新的資料夾 `%s`" % mine]
-    if guessed:
-        fix.insert(0, guessed)
     if set(old) & set(removed):
         fix.insert(0, "如果這張是按 Revert 退回之前的改動：只要還原這些紀錄資料夾，其他退回的內容都保留，再用自己的新資料夾說明為什麼退回\n"
                       "退回的內容動到必須嚴審的檔時，這張一樣是大改動，要填 5 個檔、開交接議題、請另一家模型審查；按 Revert 不會省掉這些")
@@ -506,36 +486,21 @@ def check_folder(report, base_data, top, head_branch=None):
                  "你%s了別張已經合併的紀錄：%s。那是歷史紀錄，不能改、不能刪、不能搬走，也不能拿來當這張的交件檔或錯誤歷史"
                  % ("刪掉或搬走" if old and set(old) <= set(removed) else "動到", quoted(old)), "", "\n".join(fix),
                  [(n + "/", "") for n in old])
-    if not queue:
-        why, files = reading_doubts(folders, "doubts")
-        report.check("META", "META-17", folders.get("readable") is True, "流程檔裡讀得出交件資料夾的設定",
-                     "讀不出流程檔裡的 `pr_dir`（%s）；合併之後，其他改動就能動到這裡的紀錄而不被發現"
-                     % (why or "沒有任何一個呼叫四關引擎的地方，在 `with` 直接寫 `%s/*`" % top), "pr_dir",
-                     "在呼叫 `four-gates-check` 的那個工作的 `with` 底下，直接寫 `pr_dir: %s/*`，不要用變數或運算式；"
-                     "寫在 `env`、註解或別的工作裡都不算" % top,
-                     [(n, "pr_dir") for n in files] or [(".github/workflows/ 裡執行四關檢查的流程檔", "pr_dir")])
     return name
 
 
 def describe_rule_change(base_data, config_name):
-    """流程檔裡的設定有沒有被這張改動改掉；改了就要讓核准的人看到。"""
-    folders, lines = as_dict(as_dict(base_data).get("change_folders")), []
-    moved = [n for n in as_list(as_dict(base_data).get("config_moved")) if is_text(n)]
-    if moved:
-        lines.append("專案設定檔從 %s 換成 %s（位置：流程檔的 `config_path`）。這次仍會累計原本那一份的錯誤次數，合併後就只看新的。"
-                     "不是故意的，就把它改回去。" % ("、".join(show(n, 200) for n in moved), show(config_name, 200)))
-    if as_dict(base_data).get("status") != "ok" or not folders.get("rule_change"):
-        return lines
-    before, after = ("、".join(show(v) for v in as_list(group) if is_text(v)) for group in folders["rule_change"])
-    if not before:
-        return lines + ["這張開始改用每張自己的資料夾：%s（位置：流程檔的 `pr_dir`）。" % (after or "沒有設定")]
-    if guessed_note(folders, folders.get("top")):
-        return lines + [guessed_note(folders, folders.get("top")) + "。改好後的設定是 %s（位置：流程檔的 `pr_dir`），請確認這就是原本的做法。"
-                        % (after or "沒有設定")]
-    line = "交件資料夾的規則從 %s 改成 %s（位置：流程檔的 `pr_dir`）。這次仍照 `%s/*` 檢查。" % (before, after or "沒有設定", folders.get("top"))
-    if folders.get("unprotected"):
-        line += "**合併之後，原本位置的 %d 份舊紀錄就不再受保護，** 後面的改動可以改掉或刪掉它們。" % folders["unprotected"]
-    return lines + [line + "不是故意的，就把它改回去。"]
+    data = as_dict(base_data)
+    change = data.get("folder_rule_change")
+    if not change:
+        return []
+    before, after = change
+    line = "`%s` 的 `per_change_folders` 從 %s 改成 %s；這次仍以目標分支為準，合併後才生效。" % (
+        config_name, "true" if before else "false", "true" if after else "false")
+    count = as_dict(data.get("change_folders")).get("unprotected", 0)
+    if count:
+        line += "**合併後 %d 份舊紀錄將不再受保護。**" % count
+    return [line]
 
 
 def check_change_id(report, meta, artifacts):
@@ -651,6 +616,8 @@ def check_markers(report, gate, rule_id, artifacts):
 
 def settings_problem(config):
     """設定的型別不對時，以前會被默默當成沒設定；現在要說出來。回傳 (哪一格, 問題)，沒問題是 None。"""
+    if "per_change_folders" in config and not isinstance(config["per_change_folders"], bool):
+        return "per_change_folders", "`per_change_folders` 必須是 true 或 false"
     for key in ("major_only_paths", "must_cite"):
         value = config.get(key)
         if value is not None and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
@@ -1330,7 +1297,7 @@ def run(repo_root, pr_dir, config_path=None, mode="auto", changed_files=None,
         config_path = repo_root / "project-gate.json"
     config_name = Path(os.path.relpath(str(config_path or repo_root / "project-gate.json"), str(repo_root))).as_posix()
     # changes/* 代表每張改動用自己的資料夾，要先找出是哪一個；其他寫法照原本的固定位置。
-    top = path_name(pr_dir.parent, repo_root) if pr_dir.name == "*" else None
+    top = path_name(pr_dir.parent, repo_root) if pr_dir.name == "*" and (base_data is None or as_dict(base_data).get("change_folders") is not None or as_dict(as_dict(as_dict(base_data).get("target")).get("data")).get("per_change_folders") is True or as_dict(base_data).get("status") not in ("ok", "merge_group")) else None
     if top:
         pr_dir = pr_dir.parent / (only_folder(base_data) or PLACEHOLDER)
     try:
@@ -1501,7 +1468,7 @@ def about_this_change(check, sheet):
         # META-04 與還沒填的檔，開頭已經講了。
         return check["rule_id"] != "META-04" and not all(
             p["file"] in {sheet["folder"] + n for n in sheet["stale"]} for p in check["where"])
-    own = ("META-15", "META-16", "META-17") + (() if sheet["no_folder"] else ("META-14",))
+    own = ("META-15", "META-16") + (() if sheet["no_folder"] else ("META-14",))
     return check["rule_id"] in ("META-00", "META-12", "META-13", "G4-00H") + own
 
 

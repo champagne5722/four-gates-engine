@@ -1,6 +1,6 @@
-"""新舊版對照：這次只改訊息，過或不過一項都不可以變。
+"""沒有啟用每張資料夾時，和 main 的規則與判定逐項比對。
 
-把現有測試（含這次新增的訊息測試）全部重跑一遍，每一次檢查都同時交給改訊息之前的引擎，
+把現有測試（含這次新增的訊息測試）全部重跑一遍，每一次檢查都同時交給 main 的引擎，
 逐條比對規則代號、屬於哪一關、過或不過，連順序都要一樣。
 
 以後如果刻意要改判定，請把 BASELINE 換成改判定之後的 commit，並在 PR 說明寫清楚改了什麼。
@@ -20,12 +20,11 @@ import test_base_config as flow
 import test_engine as base
 import test_exception_scenarios as scenarios
 import test_messages as messages
-import test_workflow_reading as reading
 
 import verify_gates as vg
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = "0c169ff49b83a1880bc584ba88eab9c05d2bf01f"
+BASELINE = "13c323190b54d80acaed9d4be1599f9e0548e053"
 
 
 def load_baseline():
@@ -44,6 +43,16 @@ OLD = load_baseline()
 def verdict(result):
     return (result["result"], result["mode"], result["total_checks"], result["failed_checks"],
             [(c["rule_id"], c["gate"], c["passed"]) for c in result["checks"]])
+
+
+class DuplicateWorkflowVerdict(flow.FlowCase):
+    def prepare(self):
+        self.put(flow.WORKFLOW, flow.GATES + "  other:\n    env:\n      pr_dir: changes/*\n      pr_dir: changes/*\n")
+
+    def test_repair_workflow_with_major_change(self):
+        self.branch()
+        self.put(flow.WORKFLOW, flow.GATES + "  other:\n    env:\n      pr_dir: changes/*\n")
+        self.assert_only(self.major())
 
 
 # 雲端一定要比到；本機若是淺層簽出、沒有舊版，才可以略過。
@@ -119,8 +128,11 @@ class SameVerdictTests(unittest.TestCase):
         failed = self.replay(flow.FlowTests, flow.FirstWiringTests, flow.BrokenTargetTests, flow.UnusedDefaultTests,
                              flow.UnusedHistoryCountTests, flow.ListedPathTests, messages.StaleSheetTests,
                              messages.StaleMinorSheetTests, messages.RemovedItemTests, messages.StrictFileTests,
-                             reading.LookAlikeTests, at_least=80)
+                             at_least=80)
         self.assertLessEqual({"META-04", "META-05", "META-12", "META-13", "G4-03"}, failed)
+
+    def test_duplicate_workflow_does_not_enable_folders(self):
+        self.replay(DuplicateWorkflowVerdict, at_least=1)
 
     def test_unreadable_standards(self):
         self.assertLessEqual({"META-00", "META-12", "META-13", "G4-00H"}, self.replay(flow.TableTests, at_least=40))

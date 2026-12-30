@@ -41,7 +41,7 @@ jobs:
     with:
       engine_ref: @SHA@
       # 每張改動用自己的資料夾，同時開多張才不會互相衝突。
-      pr_dir: changes/*
+      pr_dir: changes/current
 
   regression-tests:
     runs-on: ubuntu-latest
@@ -64,7 +64,7 @@ AGENTS_MD = """# @NAME@
 這個專案採用「@METHOD@」：@METHOD_TEXT@要換做法時，改 `project-gate.json` 的 `work_method` 與這一段，過關標準不變。
 
 1. 讀 `knowledge/domain-glossary.md` 與 `knowledge/business-rules.md`。規則以後者為準，要改規則先改它。
-2. 判斷大小，替這張改動取一個新代號（英文、數字、`-`、`_`），新增同名的資料夾 `changes/<代號>/`，再把 `changes/templates/` 需要的檔案複製進去。別張的資料夾是歷史紀錄，不能改、不能刪、不能搬。`templates`、`current`、`error-history` 是保留名稱，不能當代號，只差大小寫也不行。
+2. 第一次接線的改動以目標分支原本的位置交件（預設 `changes/current/`）；設定合併後，判斷大小，替每張改動取一個新代號（英文、數字、`-`、`_`），新增同名的資料夾 `changes/<代號>/`，再把 `changes/templates/` 需要的檔案複製進去。別張的資料夾是歷史紀錄，不能改、不能刪、不能搬。`templates`、`current`、`error-history` 是保留名稱，不能當代號，只差大小寫也不行。
    - **小改動（minor）**：只改文字或樣式。填 `change-meta.json`、`short-card.json`。
    - **大改動（major）**：其他全部，包括動到 `project-gate.json` 的 `major_only_paths`。設定檔、必引知識檔、錯誤歷史檔與四關流程檔不論有沒有列進去，都算大改動。清單以目標分支的版本為準，在同一個 PR 刪掉不算數。填 `change-meta.json` 與四個 `gate*.json`。
 3. 實作，執行 `python3 -m unittest discover -s tests`。
@@ -220,6 +220,7 @@ def build_files(name, engine_repo, engine_sha, method):
     files = {
         "project-gate.json": to_json({
             "project_name": name,
+            "per_change_folders": True,
             "knowledge_dir": "knowledge",
             "must_cite": ["knowledge/domain-glossary.md", "knowledge/business-rules.md"],
             "major_only_paths": ["knowledge/", "src/", ".github/", "project-gate.json",
