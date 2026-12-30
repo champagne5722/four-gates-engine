@@ -1,6 +1,6 @@
-"""新舊版對照：這次只改訊息，過或不過一項都不可以變。
+"""沒有啟用每張資料夾時，和 main 的規則與判定逐項比對。
 
-把現有測試（含這次新增的訊息測試）全部重跑一遍，每一次檢查都同時交給改訊息之前的引擎，
+把現有測試（含這次新增的訊息測試）全部重跑一遍，每一次檢查都同時交給 main 的引擎，
 逐條比對規則代號、屬於哪一關、過或不過，連順序都要一樣。
 
 以後如果刻意要改判定，請把 BASELINE 換成改判定之後的 commit，並在 PR 說明寫清楚改了什麼。
@@ -24,7 +24,7 @@ import test_messages as messages
 import verify_gates as vg
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = "0c169ff49b83a1880bc584ba88eab9c05d2bf01f"
+BASELINE = "13c323190b54d80acaed9d4be1599f9e0548e053"
 
 
 def load_baseline():
@@ -32,7 +32,8 @@ def load_baseline():
     if done.returncode:
         return None
     module = types.ModuleType("verify_gates_before")
-    exec(compile(done.stdout.decode("utf-8"), "verify_gates_before.py", "exec"), module.__dict__)
+    module.source = done.stdout.decode("utf-8")
+    exec(compile(module.source, "verify_gates_before.py", "exec"), module.__dict__)
     return module
 
 
@@ -44,6 +45,16 @@ def verdict(result):
             [(c["rule_id"], c["gate"], c["passed"]) for c in result["checks"]])
 
 
+class DuplicateWorkflowVerdict(flow.FlowCase):
+    def prepare(self):
+        self.put(flow.WORKFLOW, flow.GATES + "  other:\n    env:\n      pr_dir: changes/*\n      pr_dir: changes/*\n")
+
+    def test_repair_workflow_with_major_change(self):
+        self.branch()
+        self.put(flow.WORKFLOW, flow.GATES + "  other:\n    env:\n      pr_dir: changes/*\n")
+        self.assert_only(self.major())
+
+
 # 雲端一定要比到；本機若是淺層簽出、沒有舊版，才可以略過。
 @unittest.skipIf(OLD is None and not os.environ.get("CI"), "這份 repo 沒有完整紀錄，拿不到舊版引擎")
 class SameVerdictTests(unittest.TestCase):
@@ -51,6 +62,7 @@ class SameVerdictTests(unittest.TestCase):
         """重跑測試；seen 收集每次比對的結果，回報有幾次、涵蓋哪些沒過的規則。"""
         self.assertIsNotNone(OLD, "拿不到舊版引擎，無法對照")
         seen, different, new_run, new_check = [], [], vg.run, flow.FlowCase.check
+        new_init = scenarios.TempCase.init
 
         def compare(new, old, what):
             seen.append(new)
@@ -78,9 +90,21 @@ class SameVerdictTests(unittest.TestCase):
             compare(result, json.loads((case.top / "old.json").read_text(encoding="utf-8")), case.id())
             return result
 
+        def init(case, *extra, target=None, **options):
+            """新專案預設改用一筆一檔的錯誤歷史，舊引擎看不懂；對照時換回單一檔案，比的是同一份設定。"""
+            outcome = new_init(case, *extra, target=target, **options)
+            repo = Path(target or case.repo)
+            if outcome[0] == 0:
+                config = json.loads((repo / "project-gate.json").read_text(encoding="utf-8"))
+                config["error_history_path"] = "changes/error-history.json"
+                scenarios.write_json(repo / "project-gate.json", config)
+                scenarios.write_json(repo / "changes/error-history.json", {"errors": []})
+            return outcome
+
         suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in cases)
         outcome = unittest.TestResult()
         with mock.patch.object(vg, "run", run), mock.patch.object(flow.FlowCase, "check", check), \
+                mock.patch.object(scenarios.TempCase, "init", init), \
                 contextlib.redirect_stdout(io.StringIO()):
             suite.run(outcome)
         self.assertEqual(different, [])
@@ -95,17 +119,20 @@ class SameVerdictTests(unittest.TestCase):
                              scenarios.S1RepeatErrorAcrossPullRequests, scenarios.S2NewProjectFromZero,
                              scenarios.S3SwapMethodAndEntry, scenarios.S4MinorModeBypass, scenarios.S5StaleArtifacts,
                              scenarios.S6IrreversibleSchema, scenarios.S7KnowledgeWriteBack, at_least=500)
-        # 每一條規則都至少有一次沒過的對照，否則「一樣」只是沒測到。
-        source = (ROOT / "engine/verify_gates.py").read_text(encoding="utf-8")
-        rules = set(re.findall(r'"((?:META|MINOR|G[1-4])-\d\d[A-Z]?)"', source))
+        # 舊引擎的每一條規則都至少有一次沒過的對照，否則「一樣」只是沒測到。
+        rules = set(re.findall(r'"((?:META|MINOR|G[1-4])-\d\d[A-Z]?)"', OLD.source))
         self.assertGreater(len(rules), 60)
         self.assertEqual(rules - failed, set())
 
     def test_whole_flow(self):
         failed = self.replay(flow.FlowTests, flow.FirstWiringTests, flow.BrokenTargetTests, flow.UnusedDefaultTests,
                              flow.UnusedHistoryCountTests, flow.ListedPathTests, messages.StaleSheetTests,
-                             messages.StaleMinorSheetTests, messages.RemovedItemTests, messages.StrictFileTests, at_least=60)
+                             messages.StaleMinorSheetTests, messages.RemovedItemTests, messages.StrictFileTests,
+                             at_least=80)
         self.assertLessEqual({"META-04", "META-05", "META-12", "META-13", "G4-03"}, failed)
+
+    def test_duplicate_workflow_does_not_enable_folders(self):
+        self.replay(DuplicateWorkflowVerdict, at_least=1)
 
     def test_unreadable_standards(self):
         self.assertLessEqual({"META-00", "META-12", "META-13", "G4-00H"}, self.replay(flow.TableTests, at_least=40))
