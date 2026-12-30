@@ -1,5 +1,7 @@
 """引擎測試：每條規則都同時驗證「該過的過」與「該擋的擋」。"""
+import contextlib
 import copy
+import io
 import json
 import os
 import subprocess
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "engine"))
@@ -777,6 +780,63 @@ class LeakTests(unittest.TestCase):
         self.assertEqual(len(commit(personal, safe, "x")), 1)
         self.assertEqual(len(commit(safe, personal, "x")), 1)
         self.assertEqual(len(commit(safe, safe, "x\n\nCo-Authored-By: a <%s>" % personal)), 1)
+
+    def test_only_the_author_of_the_listed_commit_is_skipped(self):
+        """放行的只有那一筆的作者欄位；同一筆的提交者與訊息、其他每一筆，都照樣要查。"""
+        safe, personal = "noreply" + "@users.noreply.github.com", "someone" + "@gmail.com"
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", folder.name, "-c", "user.name=c", "-c", "commit.gpgsign=false"] + list(args),
+                                  check=True, capture_output=True).stdout.decode("utf-8").strip()
+
+        def commit(author, committer, message):
+            git("-c", "user.email=" + committer, "commit", "-q", "--allow-empty", "--author=a <%s>" % author, "-m", message)
+            return git("rev-parse", "HEAD")
+
+        def scan(*listed):
+            """回傳有問題的 commit，以及印出來的字。"""
+            printed = io.StringIO()
+            with mock.patch.object(scan_leaks, "LEGACY_AUTHOR_EMAIL_SHAS", frozenset(listed)), \
+                    contextlib.redirect_stdout(printed):
+                found = [f["file"] for f in scan_leaks.scan_git_log(folder.name)]
+            return found, printed.getvalue()
+
+        git("init", "-q")
+        first = commit(personal, safe, "舊的合併紀錄")
+        name = "commit " + first[:10]
+        self.assertEqual(scan()[0], [name])
+        found, printed = scan(first)
+        self.assertEqual(found, [])
+        self.assertIn(first, printed)
+        self.assertNotIn("@", printed)
+        for close in (first[:10], first[:39], first.upper(), ""):
+            self.assertEqual(scan(close), ([name], ""), close)
+        for author, committer, message in ((personal, safe, "新的一筆"), (personal, personal, "x"),
+                                           (personal, safe, "Co-Authored-By: a <%s>" % personal)):
+            newest = commit(author, committer, message)
+            self.assertEqual(scan(first)[0], ["commit " + newest[:10]], message)
+            # 就算把這一筆也放行，提交者或訊息裡的信箱還是要擋
+            self.assertEqual(scan(first, newest)[0], [] if message == "新的一筆" else ["commit " + newest[:10]], message)
+            git("reset", "-q", "--hard", first)
+
+    def test_listed_commits_are_exactly_the_accepted_one(self):
+        self.assertEqual(scan_leaks.LEGACY_AUTHOR_EMAIL_SHAS, {"548bb4046cde85aaa534a564ca29d9e5a1fcd7e3"})
+
+    def test_history_of_this_repo_is_clean(self):
+        """實際掃到那一筆的時候要過，而且要看得到提醒。"""
+        sha = "548bb4046cde85aaa534a564ca29d9e5a1fcd7e3"
+        there = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", sha], capture_output=True).returncode == 0
+        if not there and not os.environ.get("CI"):
+            self.skipTest("這份 repo 沒有完整紀錄")
+        with tempfile.TemporaryDirectory() as folder:
+            for args in (["clone", "-q", "--no-checkout", str(ROOT), folder], ["-C", folder, "update-ref", "--no-deref", "HEAD", sha]):
+                subprocess.run(["git"] + args, check=True, capture_output=True)
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.assertEqual(scan_leaks.scan_git_log(folder), [])
+            self.assertEqual(printed.getvalue().count(sha), 1)
 
     def test_this_repo_is_clean(self):
         self.assertEqual(scan_leaks.scan(ROOT), [])
